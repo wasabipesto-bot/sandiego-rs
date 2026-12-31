@@ -125,8 +125,8 @@ pub async fn router(
         .layer(middleware::from_fn_with_state(app.clone(), auth::require_token))
         .route("/openapi.json", get(api::openapi));
     Ok(Router::new()
-        .merge(pages)
-        .nest("/api/v1", api)
+        .merge(pages.layer(middleware::from_fn(fresh)))
+        .nest("/api/v1", api.layer(middleware::from_fn(fresh)))
         .route("/healthz", get(pages::healthz))
         .route("/metrics", get(pages::prometheus))
         .route("/style.css", get(style))
@@ -148,6 +148,29 @@ async fn manifest() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, HeaderValue::from_static("application/manifest+json"))], body.to_string())
 }
 
+const STYLE: &str = include_str!("../../templates/style.css");
+
+/// The stylesheet's address changes with its content, so no browser or proxy can pair a new page with old styles.
+pub fn style_url() -> String {
+    static URL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let hash =
+            STYLE.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        format!("/style.css?v={hash:016x}")
+    });
+    URL.clone()
+}
+
 async fn style() -> impl IntoResponse {
-    ([(header::CONTENT_TYPE, HeaderValue::from_static("text/css"))], include_str!("../../templates/style.css"))
+    let headers = [
+        (header::CONTENT_TYPE, HeaderValue::from_static("text/css; charset=utf-8")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=31536000, immutable")),
+    ];
+    (headers, STYLE)
+}
+
+/// Pages hold personal data and change by the minute: no copy is reused without asking.
+async fn fresh(request: axum::extract::Request, next: middleware::Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("private, no-store"));
+    response
 }

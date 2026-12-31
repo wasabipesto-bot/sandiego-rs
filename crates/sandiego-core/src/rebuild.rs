@@ -77,6 +77,13 @@ fn choose(candidates: &[(i16, i16, Option<i16>)]) -> Option<i16> {
     candidates.iter().filter(|c| hours(c.2) * 2 >= most).min_by_key(|c| c.0).map(|c| c.1)
 }
 
+/// What to multiply detail by so that it adds up to the day's total. Beyond a factor of four one of the two is
+/// plainly incomplete, and stretching it would invent a shape for the day.
+fn scale(total: Option<f64>, detail: f64) -> Option<f64> {
+    let factor = total? / detail;
+    (detail > 0.0 && (0.25..=4.0).contains(&factor)).then_some(factor)
+}
+
 pub struct Rebuilder {
     pub tz: Tz,
     metrics: Vec<Metric>,
@@ -143,6 +150,16 @@ impl Rebuilder {
         for (metric, stat, value) in overrides {
             out.retain(|r| (r.0, &r.1) != (metric, &stat));
             out.extend(value.map(|v| (metric, stat, v, None, None)));
+        }
+
+        // Detail and total can come from different sources: the ring only gives steps per day, the phone per quarter
+        // hour. The total is the trusted number, so totals within the day are scaled to add up to it.
+        for m in self.metrics.iter().filter(|m| m.intraday && matches!(m.daily_stats[0].as_str(), "sum" | "hours")) {
+            let total = out.iter().find(|r| r.0 == m.id && r.1 == m.daily_stats[0]).map(|r| r.2);
+            let detail: f64 = fast.iter().filter(|r| r.0 == m.id).map(|r| r.2).sum();
+            if let Some(factor) = scale(total, detail) {
+                fast.iter_mut().filter(|r| r.0 == m.id).for_each(|r| r.2 *= factor);
+            }
         }
 
         sqlx::query("DELETE FROM daily WHERE day = $1").bind(date).execute(&mut *tx).await?;
@@ -313,5 +330,13 @@ mod tests {
         assert_eq!(choose(&[(1, 10, Some(1)), (2, 20, Some(14))]), Some(20));
         assert_eq!(choose(&[(1, 10, None), (2, 20, Some(24))]), Some(10));
         assert_eq!(choose(&[]), None);
+    }
+
+    #[test]
+    fn detail_is_scaled_only_within_reason() {
+        assert_eq!(scale(Some(7000.0), 14000.0), Some(0.5));
+        assert_eq!(scale(Some(7000.0), 100.0), None);
+        assert_eq!(scale(Some(7000.0), 0.0), None);
+        assert_eq!(scale(None, 100.0), None);
     }
 }

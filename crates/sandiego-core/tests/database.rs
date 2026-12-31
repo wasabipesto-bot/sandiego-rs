@@ -80,6 +80,24 @@ async fn storage_rebuild_and_permissions() {
     rebuilder.run_dirty(&pool, 100).await.unwrap();
     assert_eq!(daily(&pool, "2026-06-01", "steps", "sum").await.unwrap().0, 720.0);
 
+    // The ring's daily total wins, and the phone's detail is scaled to it.
+    let mut tx = pool.begin().await.unwrap();
+    write::upsert_samples(&mut tx, New_York, steps, phone, &hourly("2026-06-12T08:00:00-04:00", 10, 100.0))
+        .await
+        .unwrap();
+    let whole = Sample { ts: t("2026-06-12T00:00:00-04:00"), width_s: Some(86_400), value: 600.0 };
+    write::upsert_samples(&mut tx, New_York, steps, oura, &[whole]).await.unwrap();
+    tx.commit().await.unwrap();
+    rebuilder.run_dirty(&pool, 100).await.unwrap();
+    assert_eq!(daily(&pool, "2026-06-12", "steps", "sum").await, Some((600.0, Some("oura".into()))));
+    let detail: f64 = sqlx::query_scalar("SELECT sum(steps) FROM api.intraday_5m WHERE time >= $1 AND time < $2")
+        .bind(t("2026-06-12T00:00:00-04:00"))
+        .bind(t("2026-06-13T00:00:00-04:00"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!((detail - 600.0).abs() < 1e-6);
+
     // A source ruled out for a metric is ignored even when it is the only one.
     let takeout = write::source_id(&pool, "google_takeout").await.unwrap();
     let mut tx = pool.begin().await.unwrap();
