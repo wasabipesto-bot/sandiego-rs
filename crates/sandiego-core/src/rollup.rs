@@ -18,8 +18,16 @@ pub struct Sample {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Span {
     pub label: String,
+    /// What the span counts as besides its label, such as a named flat that was home.
+    pub r#type: Option<String>,
     pub start: DateTime<Utc>,
     pub end: DateTime<Utc>,
+}
+
+impl Span {
+    pub fn is(&self, wanted: Option<&str>) -> bool {
+        wanted.is_none_or(|w| self.label == w || self.r#type.as_deref() == Some(w))
+    }
 }
 
 /// The part of a sample that falls inside a window.
@@ -196,7 +204,7 @@ mod tests {
 
     #[test]
     fn bedtime_is_hours_from_midnight() {
-        let night = Span { label: "main".into(), start: at(-0.5), end: at(7.0) };
+        let night = Span { label: "main".into(), r#type: None, start: at(-0.5), end: at(7.0) };
         assert_eq!(span_stat("start", &[&night], &day(), New_York, true), Some(-0.5));
         assert_eq!(span_stat("end", &[&night], &day(), New_York, true), Some(7.0));
         assert_eq!(span_stat("hours", &[&night], &day(), New_York, true), Some(7.5));

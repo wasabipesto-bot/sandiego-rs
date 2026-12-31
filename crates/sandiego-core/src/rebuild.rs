@@ -56,8 +56,7 @@ impl Candidate {
         if let Some(v) = self.whole_day {
             return vec![(metric.daily_stats[0].clone(), v)];
         }
-        let matching: Vec<&Span> =
-            self.spans.iter().filter(|s| metric.span_label.as_ref().is_none_or(|l| *l == s.label)).collect();
+        let matching: Vec<&Span> = self.spans.iter().filter(|s| s.is(metric.span_label.as_deref())).collect();
         let value = |stat: &str| {
             if self.spans.is_empty() {
                 sample_stat(stat, &self.samples, day.start, day.end)
@@ -214,8 +213,8 @@ impl Rebuilder {
                 c.entry(source).or_default().samples.push(Sample { ts, width_s, value });
             }
         }
-        let spans: Vec<(i16, String, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT source_id, kind, label, start_ts, end_ts FROM span
+        let spans: Vec<(i16, String, String, DateTime<Utc>, DateTime<Utc>, Option<String>)> = sqlx::query_as(
+            "SELECT source_id, kind, label, start_ts, end_ts, attrs->>'type' FROM span
              WHERE kind = ANY($1) AND end_ts >= $2 AND start_ts < $3 AND start_ts > $2 - interval '40 days'
              ORDER BY start_ts",
         )
@@ -224,12 +223,12 @@ impl Rebuilder {
         .bind(day.end)
         .fetch_all(&mut *tx)
         .await?;
-        for (source, kind, label, start, end) in spans {
+        for (source, kind, label, start, end, r#type) in spans {
             for m in self.metrics.iter().filter(|m| m.span_kind.as_ref() == Some(&kind)) {
                 let belongs = if m.day_rule == "end" { date_of(self.tz, end) == day.date } else { end > day.start };
                 if belongs {
                     let c = found.entry(m.id).or_default().entry(source).or_default();
-                    c.spans.push(Span { label: label.clone(), start, end });
+                    c.spans.push(Span { label: label.clone(), r#type: r#type.clone(), start, end });
                 }
             }
         }
@@ -263,7 +262,7 @@ impl Rebuilder {
         let from_spans: Vec<Sample> = c
             .spans
             .iter()
-            .filter(|s| m.span_label.as_ref().is_none_or(|l| *l == s.label))
+            .filter(|s| s.is(m.span_label.as_deref()))
             .flat_map(|s| pieces(s.start.max(day.start), s.end.min(day.end)))
             .collect();
         let samples = if c.spans.is_empty() { &c.samples } else { &from_spans };

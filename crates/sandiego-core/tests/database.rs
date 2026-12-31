@@ -155,6 +155,16 @@ async fn storage_rebuild_and_permissions() {
     assert_eq!(daily(&pool, "2026-06-03", "time_work", "hours").await.unwrap().0, 0.0);
     assert_eq!(daily(&pool, "2026-06-04", "time_work", "hours").await, None);
 
+    // A visit under its own name still counts as what it was.
+    let mut tx = pool.begin().await.unwrap();
+    let flat = span("place", "Old Flat", "2026-06-15T01:00:00-04:00", "2026-06-15T06:00:00-04:00");
+    write::upsert_spans_with(&mut tx, New_York, phone, "place", &[(flat, serde_json::json!({ "type": "Home" }))])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    rebuilder.run_dirty(&pool, 100).await.unwrap();
+    assert_eq!(daily(&pool, "2026-06-15", "time_home", "hours").await.unwrap().0, 5.0);
+
     // The reader sees the views and nothing else, and cannot write.
     let mut reader = pool.acquire().await.unwrap();
     sqlx::query(AssertSqlSafe(format!("SET ROLE {}", db::READER))).execute(&mut *reader).await.unwrap();
