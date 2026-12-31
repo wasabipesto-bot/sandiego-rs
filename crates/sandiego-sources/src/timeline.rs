@@ -2,11 +2,11 @@
 //! overlapping exports are fine.
 use crate::{finish, sha256};
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
 use sandiego_core::{
     config::Place,
-    days::touched,
+    days::{date_of, touched},
     rollup::Sample,
     write::{self, NewSpan},
 };
@@ -91,7 +91,7 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
 /// The place's name, and what it counts as. Your own names win: the smallest place that contains the point, and the
 /// nearest of several equally small ones, so a building beats the campus around it and a shop beats its neighbour.
 /// A name does not hide that Google saw home or work there: moving house changes that over the years, a name does not.
-fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> (String, Option<String>) {
+fn name(at: Option<(f64, f64)>, semantic: Option<&str>, day: NaiveDate, places: &[Place]) -> (String, Option<String>) {
     let near = at.and_then(|at| {
         places
             .iter()
@@ -106,7 +106,16 @@ fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> (St
         _ => None,
     };
     match near {
-        Some(p) => (p.name.clone(), p.counts_as.clone().or(guess.map(String::from))),
+        Some(p) => {
+            let now = p.from.is_none_or(|d| day >= d) && p.until.is_none_or(|d| day < d);
+            let counts = match &p.counts_as {
+                Some(c) if now => Some(c.clone()),
+                // Outside those days the place is not that; Google may still know it as something else.
+                Some(c) => guess.filter(|g| g != c).map(String::from),
+                None => guess.map(String::from),
+            };
+            (p.name.clone(), counts)
+        }
         None => (guess.unwrap_or(UNNAMED).into(), guess.map(String::from)),
     }
 }
@@ -142,7 +151,7 @@ struct Parsed {
     walk: Vec<Sample>,
 }
 
-fn parse(segments: &[Segment], places: &[Place]) -> Parsed {
+fn parse(segments: &[Segment], places: &[Place], tz: Tz) -> Parsed {
     let mut out = Parsed::default();
     for s in segments.iter().filter(|s| s.end_time > s.start_time) {
         let id = s.start_time.timestamp_millis().to_string();
@@ -160,7 +169,7 @@ fn parse(segments: &[Segment], places: &[Place]) -> Parsed {
                 continue;
             }
             let at = v.top_candidate.place_location.as_ref().and_then(coordinates);
-            let (label, r#type) = name(at, v.top_candidate.semantic_type.as_deref(), places);
+            let (label, r#type) = name(at, v.top_candidate.semantic_type.as_deref(), date_of(tz, s.start_time), places);
             out.places.push(span("place", &label));
             out.journeys.push(span("activity", "still"));
             out.located.push(Located {
@@ -208,7 +217,7 @@ pub async fn import(pool: &PgPool, file: &Path, places: &[Place], tz: Tz, apply:
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let export: Export = serde_json::from_slice(&bytes)
         .context("this does not look like a Timeline export from an Android phone (no semanticSegments)")?;
-    let parsed = parse(&export.semantic_segments, places);
+    let parsed = parse(&export.semantic_segments, places, tz);
     let first = parsed.journeys.iter().map(|s| s.start).min();
     let last = parsed.journeys.iter().map(|s| s.start).max();
     let (Some(first), Some(last)) = (first, last) else { anyhow::bail!("the export holds no visits or journeys") };
@@ -290,6 +299,7 @@ fn unnamed(parsed: &Parsed, report: &mut String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono_tz::America::New_York as TZ;
 
     const EXPORT: &str = r#"{"semanticSegments": [
         {"startTime": "2026-06-01T00:00:00.000-04:00", "endTime": "2026-06-01T08:00:00.000-04:00",
@@ -311,13 +321,21 @@ mod tests {
     #[test]
     fn visits_and_journeys() {
         let export: Export = serde_json::from_str(EXPORT).unwrap();
-        let cafe = Place { name: "Café".into(), latitude: 40.1, longitude: -75.0, radius_m: 100.0, counts_as: None };
-        let out = parse(&export.semantic_segments, &[cafe]);
+        let cafe = Place {
+            name: "Café".into(),
+            latitude: 40.1,
+            longitude: -75.0,
+            radius_m: 100.0,
+            counts_as: None,
+            from: None,
+            until: None,
+        };
+        let out = parse(&export.semantic_segments, &[cafe], TZ);
         assert_eq!(out.places.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["Home", "Café"]);
         assert_eq!(out.journeys.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["still", "vehicle", "still"]);
         assert_eq!(out.drive.iter().map(|s| s.value).sum::<f64>(), 10.0);
         assert!(out.walk.iter().all(|s| s.value == 0.0));
-        assert_eq!(parse(&export.semantic_segments, &[]).places[1].label, UNNAMED);
+        assert_eq!(parse(&export.semantic_segments, &[], TZ).places[1].label, UNNAMED);
     }
 
     #[test]
@@ -328,11 +346,13 @@ mod tests {
             longitude: -75.0,
             radius_m,
             counts_as: None,
+            from: None,
+            until: None,
         };
         // The two shops are about 67 m apart, inside each other's circles.
         let mut places = [place("Campus", 40.0, 1200.0), place("Pizza", 40.0, 100.0), place("Grocer", 40.0006, 100.0)];
         let find = |lat: f64, semantic: Option<&str>, places: &[Place]| {
-            let (name, counts) = name(Some((lat, -75.0)), semantic, places);
+            let (name, counts) = name(Some((lat, -75.0)), semantic, "2026-06-01".parse().unwrap(), places);
             (name, counts.unwrap_or_default())
         };
         let is = |a: &str, b: &str| (a.to_string(), b.to_string());
@@ -343,6 +363,25 @@ mod tests {
         assert_eq!(find(40.05, Some("INFERRED_HOME"), &places), is("Home", "Home"));
         places[1].counts_as = Some("Home".into());
         assert_eq!(find(40.0, None, &places), is("Pizza", "Home"));
+    }
+
+    #[test]
+    fn a_home_is_home_only_while_it_was() {
+        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        let flat = Place {
+            name: "Flat".into(),
+            latitude: 40.0,
+            longitude: -75.0,
+            radius_m: 100.0,
+            counts_as: Some("Home".into()),
+            from: Some(d("2017-08-17")),
+            until: Some(d("2018-08-16")),
+        };
+        let counts = |day: &str, semantic| name(Some((40.0, -75.0)), semantic, d(day), std::slice::from_ref(&flat)).1;
+        assert_eq!(counts("2017-08-17", None).as_deref(), Some("Home"));
+        assert_eq!(counts("2017-08-16", None), None);
+        assert_eq!(counts("2018-08-16", Some("HOME")), None);
+        assert_eq!(counts("2020-01-01", Some("WORK")).as_deref(), Some("Work"));
     }
 
     #[test]

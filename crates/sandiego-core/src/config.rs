@@ -74,8 +74,12 @@ pub struct Place {
     pub latitude: f64,
     pub longitude: f64,
     pub radius_m: f64,
-    /// `Home` or `Work`: count all time here as that, even when Google did not see it that way.
+    /// `Home` or `Work`: count time here as that, whatever Google thought.
     pub counts_as: Option<String>,
+    /// The days it did, from the first up to but not including the last. Visits on other days do not count as it, even
+    /// when Google thinks so: a parents' house stops being home.
+    pub from: Option<chrono::NaiveDate>,
+    pub until: Option<chrono::NaiveDate>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
