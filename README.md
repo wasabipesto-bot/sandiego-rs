@@ -6,9 +6,9 @@ Your personal data in one place you control: sleep, steps, heart rate, climate, 
 
 One program, `sandiego`, does everything:
 
-- **Connectors** poll Home Assistant, Oura and Open-Meteo, each on its own schedule, and catch up after an outage.
+- **Connectors** poll Home Assistant, Oura, Spotify and Open-Meteo, each on its own schedule, and catch up after an outage.
 - **A daily rebuild** turns readings into one value per day and one per five minutes, always from the original data. When several sources cover a day, the best-ranked one with reasonable coverage wins.
-- **Importers** bring in Google Timeline, Google Fit, odometer spreadsheets and old values from Prometheus.
+- **Importers** bring in Google Timeline, Google Fit, Spotify exports, odometer spreadsheets and old values from Prometheus.
 - **A small web app** logs mood, water and odometer readings, shows any day hour by hour, and shows the state of each source.
 - **Phone notifications** ask for a mood, and tell you once when a source has gone quiet.
 - **A read-only API** serves other programs, including plain SQL.
@@ -78,6 +78,14 @@ just run import google-timeline /imports/Timeline.json --apply
 Repeat whenever you like: a newer export replaces the period it covers. Timeline does not name places, so the import lists the ones worth adding to `config.toml` as `[[place]]`; import again after adding some. Coordinates are kept in the database but never shown by the API.
 
 Each `[[vehicle]]` gets an odometer. `import odometer FILE.csv --vehicle KEY` reads a spreadsheet with a date and a reading per line, and the Miles page takes new ones. The miles between two readings are shared among the days in proportion to driving seen by Timeline or the phone, and always add up exactly to the odometer. Miles in a vehicle that was read daily are not counted towards the others.
+
+## Music
+
+Ask Spotify for your **extended streaming history**, and import the .zip as it arrives: `import spotify FILE.zip`. It holds every play with its real length. The smaller **account data** export works too.
+
+To cover the time until your next export, create an app in the [Spotify dashboard](https://developer.spotify.com/dashboard) with the redirect address `<public_url>/connect/spotify/callback`, put its ID and secret in `.env`, add a `[spotify]` section, and press **Connect Spotify** on the status page. Spotify only gives the last 50 plays, and asks you to sign in again every six months. A later export replaces what was worked out from recent plays.
+
+Genres come from `import labels FILE.csv --kind listen`, a list of artist, genre and weight. `api.listens` and `api.listening_by_genre` are made for charts.
 
 ## Weather
 

@@ -251,14 +251,14 @@ pub async fn openapi() -> Json<serde_json::Value> {
                 param("resolution", false, "raw (default) or 5m")
             ])),
             "/spans": get("Things with a start and an end", json!([
-                param("kind", true, "sleep, sleep_stage, place, activity, screen"),
+                param("kind", true, "sleep, sleep_stage, place, activity, screen, workout, listen"),
                 param("from", true, "RFC 3339 time"),
                 param("to", true, "RFC 3339 time, exclusive")
             ])),
             "/query": { "post": {
                 "summary": "Run one read-only SELECT (PostgreSQL)",
                 "description": "Views: daily_wide (day, one column per metric), daily, metrics, samples, five_minutes, intraday_5m, \
-                    intraday_1m, spans, label_groups, connectors. Limits: 5 seconds, 10,000 rows. Column names must be unique.",
+                    intraday_1m, spans, listens, listening_by_genre, label_groups, connectors. Limits: 5 seconds, 10,000 rows. Column names must be unique.",
                 "requestBody": { "required": true, "content": { "application/json": { "schema": {
                     "type": "object", "required": ["sql"], "properties": { "sql": { "type": "string" } } } } } },
                 "responses": { "200": { "description": "rows (array of objects) and truncated (boolean)" },

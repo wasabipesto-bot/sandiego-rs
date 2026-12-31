@@ -1,5 +1,8 @@
 //! Oura, API v2. Documents are kept in `raw_event`; samples and spans are derived from them.
-use crate::{Connector, Feed, Polled};
+use crate::{
+    Connector, Feed, Polled,
+    oauth::{OAuthApp, Service},
+};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Days, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -10,15 +13,12 @@ use sandiego_core::{
     write::{self, NewSpan},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use std::collections::BTreeMap;
 
 pub const NAME: &str = "oura";
 const API: &str = "https://api.ouraring.com";
-const AUTHORIZE: &str = "https://cloud.ouraring.com/oauth/authorize";
-const SCOPES: &str = "personal daily heartrate workout tag session spo2";
-const AGENT: &str = concat!("sandiego/", env!("CARGO_PKG_VERSION"));
 /// Oura revises recent days, so each poll re-reads this much.
 const OVERLAP: Days = Days::new(7);
 /// Before the first generation of rings that this API covers.
@@ -36,102 +36,19 @@ const DOCUMENTS: &[&str] = &[
     "enhanced_tag",
 ];
 
-/// The registered Oura application, and how to sign in to it.
-#[derive(Clone)]
-pub struct OuraApp {
-    pub client_id: String,
-    pub client_secret: String,
-    pub redirect: String,
-    http: reqwest::Client,
-}
-
-#[derive(Deserialize)]
-struct Tokens {
-    access_token: String,
-    refresh_token: String,
-    expires_in: i64,
-}
-
-impl OuraApp {
-    pub fn new(client_id: String, client_secret: String, public_url: &str) -> Result<Self> {
-        let http = reqwest::Client::builder().user_agent(AGENT).timeout(std::time::Duration::from_secs(60)).build()?;
-        let redirect = format!("{}/connect/oura/callback", public_url.trim_end_matches('/'));
-        Ok(Self { client_id, client_secret, redirect, http })
-    }
-
-    pub fn authorize_url(&self, state: &str) -> Result<String> {
-        let query = [
-            ("response_type", "code"),
-            ("client_id", &self.client_id),
-            ("redirect_uri", &self.redirect),
-            ("scope", SCOPES),
-            ("state", state),
-        ];
-        Ok(self.http.get(AUTHORIZE).query(&query).build()?.url().to_string())
-    }
-
-    async fn token(&self, form: &[(&str, &str)]) -> Result<Value> {
-        let mut form = form.to_vec();
-        form.push(("client_id", &self.client_id));
-        form.push(("client_secret", &self.client_secret));
-        let response = self.http.post(format!("{API}/oauth/token")).form(&form).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            // Oura's error body names the reason and holds no secrets.
-            bail!("Oura sign-in failed ({status}): {}", response.text().await.unwrap_or_default());
-        }
-        let t: Tokens = response.json().await?;
-        let expires = Utc::now() + Duration::seconds(t.expires_in);
-        Ok(json!({ "access_token": t.access_token, "refresh_token": t.refresh_token, "expires": expires }))
-    }
-
-    /// Finish signing in with the code Oura sent back.
-    pub async fn connect(&self, pool: &PgPool, code: &str) -> Result<()> {
-        let credentials = self
-            .token(&[("grant_type", "authorization_code"), ("code", code), ("redirect_uri", &self.redirect)])
-            .await?;
-        sqlx::query(
-            "INSERT INTO connector_secret (connector, credentials) VALUES ($1, $2)
-             ON CONFLICT (connector) DO UPDATE SET credentials = excluded.credentials",
-        )
-        .bind(NAME)
-        .bind(credentials)
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-
-    /// A valid access token. Refresh tokens work once, so the new pair is saved before it is used, and the row stays
-    /// locked meanwhile.
-    async fn access(&self, pool: &PgPool, force: bool) -> Result<String> {
-        let mut tx = pool.begin().await?;
-        let held: Option<Value> =
-            sqlx::query_scalar("SELECT credentials FROM connector_secret WHERE connector = $1 FOR UPDATE")
-                .bind(NAME)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let mut held = held.context("not connected yet: press Connect on the status page")?;
-        let expires: DateTime<Utc> = serde_json::from_value(held["expires"].clone())?;
-        if force || expires - Utc::now() < Duration::days(1) {
-            let refresh = held["refresh_token"].as_str().context("no refresh token")?;
-            held = self
-                .token(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])
-                .await
-                .context("press Connect on the status page to sign in again")?;
-            sqlx::query("UPDATE connector_secret SET credentials = $2 WHERE connector = $1")
-                .bind(NAME)
-                .bind(&held)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
-        Ok(held["access_token"].as_str().context("no access token")?.to_string())
-    }
-}
+pub const SERVICE: Service = Service {
+    name: NAME,
+    title: "Oura",
+    authorize: "https://cloud.ouraring.com/oauth/authorize",
+    token: "https://api.ouraring.com/oauth/token",
+    scopes: "personal daily heartrate workout tag session spo2",
+    basic: false,
+    margin: Duration::days(1),
+};
 
 pub struct OuraConnector {
     config: Oura,
-    app: OuraApp,
+    app: OAuthApp,
     tz: Tz,
     pool: PgPool,
 }
@@ -143,7 +60,7 @@ struct Page {
 }
 
 impl OuraConnector {
-    pub fn new(config: Oura, app: OuraApp, tz: Tz, pool: PgPool) -> Self {
+    pub fn new(config: Oura, app: OAuthApp, tz: Tz, pool: PgPool) -> Self {
         Self { config, app, tz, pool }
     }
 
@@ -502,6 +419,7 @@ fn phases_to_spans(phases: &str, start: DateTime<Utc>, end: DateTime<Utc>, id: &
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn d(s: &str) -> NaiveDate {
         s.parse().unwrap()
@@ -553,20 +471,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sign_in_address_is_complete() {
-        let app = OuraApp::new("id".into(), "secret".into(), "https://x.example/").unwrap();
-        let url = app.authorize_url("abc").unwrap();
-        assert!(url.contains("redirect_uri=https%3A%2F%2Fx.example%2Fconnect%2Foura%2Fcallback"), "{url}");
-        assert!(url.contains("state=abc") && !url.contains("secret"));
-    }
-
     /// Oura's sandbox serves made-up documents in the real format to anyone:
     /// `cargo test -p sandiego-sources sandbox -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "needs the network"]
     async fn sandbox_documents_are_understood() {
-        let http = reqwest::Client::builder().user_agent(AGENT).build().unwrap();
+        let http = reqwest::Client::builder().user_agent("sandiego").build().unwrap();
         for kind in DOCUMENTS {
             let url = format!("{API}/v2/sandbox/usercollection/{kind}");
             let range = [("start_date", "2026-06-01"), ("end_date", "2026-06-10")];

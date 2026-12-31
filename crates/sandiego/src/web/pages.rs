@@ -1,7 +1,7 @@
 use super::{App, Failure};
 use askama::Template;
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect},
 };
@@ -35,8 +35,8 @@ struct Status {
     connectors: Vec<Connector>,
     metrics: Vec<Coverage>,
     waiting: i64,
-    /// Whether Oura can be connected here, and whether it is.
-    oura: Option<bool>,
+    /// Services that can be connected here: name, title, and whether they are.
+    services: Vec<(&'static str, &'static str, bool)>,
     version: &'static str,
 }
 
@@ -75,22 +75,25 @@ pub async fn status(State(app): State<App>) -> Result<Html<String>, Failure> {
     .fetch_all(&app.pool)
     .await?;
     let waiting = sqlx::query_scalar("SELECT count(*) FROM dirty_day").fetch_one(&app.pool).await?;
-    let connected: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM connector_secret WHERE connector = 'oura')")
-        .fetch_one(&app.pool)
-        .await?;
-    let oura = app.ring.is_some().then_some(connected);
-    let page = Status { connectors, metrics, waiting, oura, version: env!("CARGO_PKG_VERSION") };
+    let connected: Vec<String> =
+        sqlx::query_scalar("SELECT connector FROM connector_secret").fetch_all(&app.pool).await?;
+    let services = app
+        .services
+        .iter()
+        .map(|(name, s)| (*name, s.app.service.title, connected.iter().any(|c| c == name)))
+        .collect();
+    let page = Status { connectors, metrics, waiting, services, version: env!("CARGO_PKG_VERSION") };
     Ok(Html(page.render()?))
 }
 
-const STATE_COOKIE: &str = "sandiego_oura_state";
+const STATE_COOKIE: &str = "sandiego_connect_state";
 
-/// Send the browser to Oura, remembering a random value that must come back with it.
-pub async fn connect_oura(State(app): State<App>) -> Result<impl IntoResponse, Failure> {
-    let ring = app.ring.as_ref().ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "Oura is not set up"))?;
+/// Send the browser to the service, remembering a random value that must come back with it.
+pub async fn connect(State(app): State<App>, Path(name): Path<String>) -> Result<impl IntoResponse, Failure> {
+    let service = app.services.get(name.as_str()).ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "not set up"))?;
     let state: String = std::iter::repeat_with(rand::random::<u8>).take(16).map(|b| format!("{b:02x}")).collect();
     let cookie = format!("{STATE_COOKIE}={state}; Path=/connect; Max-Age=600; HttpOnly; Secure; SameSite=Lax");
-    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&ring.app.authorize_url(&state)?)))
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&service.app.authorize_url(&state)?)))
 }
 
 #[derive(serde::Deserialize)]
@@ -100,12 +103,13 @@ pub struct Returned {
     error: Option<String>,
 }
 
-pub async fn connected_oura(
+pub async fn connected(
     State(app): State<App>,
+    Path(name): Path<String>,
     headers: HeaderMap,
     Query(q): Query<Returned>,
 ) -> Result<Redirect, Failure> {
-    let ring = app.ring.as_ref().ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "Oura is not set up"))?;
+    let service = app.services.get(name.as_str()).ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "not set up"))?;
     let refuse = |why: &str| Failure::new(StatusCode::BAD_REQUEST, why);
     let cookies = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let sent = cookies.split("; ").find_map(|c| c.strip_prefix(STATE_COOKIE)?.strip_prefix('='));
@@ -113,14 +117,14 @@ pub async fn connected_oura(
         return Err(refuse("this sign-in did not start here, or took too long; press Connect again"));
     }
     if let Some(e) = q.error {
-        return Err(refuse(&format!("Oura said: {e}")));
+        return Err(refuse(&format!("{} said: {e}", service.app.service.title)));
     }
-    let code = q.code.ok_or_else(|| refuse("Oura sent no code"))?;
-    ring.app.connect(&app.pool, &code).await.map_err(|e| {
-        tracing::error!("connecting Oura: {e:#}");
+    let code = q.code.ok_or_else(|| refuse("no code was sent"))?;
+    service.app.connect(&app.pool, &code).await.map_err(|e| {
+        tracing::error!("connecting {name}: {e:#}");
         Failure::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
     })?;
-    ring.kick.notify_one();
+    service.kick.notify_one();
     Ok(Redirect::to("/status"))
 }
 

@@ -22,6 +22,7 @@ struct Page {
     /// Built here from numbers and escaped labels.
     svg: String,
     places: Vec<(String, String, String)>,
+    artists: Vec<(String, String)>,
     notes: Vec<(String, String)>,
 }
 
@@ -56,6 +57,7 @@ fn colour(label: &str) -> &'static str {
         "running" => "#a8643a",
         "vehicle" => "#7a5ca0",
         "cycling" => "#2f7a80",
+        "music" => "#94476b",
         _ => {
             const OTHERS: [&str; 6] = ["#8a5a2b", "#2f7a80", "#94476b", "#5f6b2c", "#6a4f9a", "#9a4a3c"];
             OTHERS[label.bytes().fold(7usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into())) % OTHERS.len()]
@@ -200,6 +202,36 @@ pub async fn show(State(app): State<App>, Path(date): Path<NaiveDate>) -> Result
         *quarters.entry(t.hour() * 4 + t.minute() / 15).or_default() += v;
     }
 
+    let plays: Vec<(String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT artist, start_ts, end_ts FROM api.listens WHERE end_ts > $1 AND start_ts < $2 ORDER BY start_ts",
+    )
+    .bind(day.start)
+    .bind(day.end)
+    .fetch_all(&app.pool)
+    .await?;
+    // Songs are far too many to draw; a sitting is everything without a ten minute break.
+    let mut sittings: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    let mut minutes: BTreeMap<&str, f64> = BTreeMap::new();
+    for (artist, a, b) in &plays {
+        *minutes.entry(artist).or_default() += ((*b).min(day.end) - (*a).max(day.start)).as_seconds_f64() / 60.0;
+        match sittings.last_mut() {
+            Some(s) if *a - s.1 < chrono::Duration::minutes(10) => s.1 = s.1.max(*b),
+            _ => sittings.push((*a, *b)),
+        }
+    }
+    let music: Vec<Piece> = sittings
+        .iter()
+        .map(|(a, b)| Piece {
+            label: "music".into(),
+            from: part(*a),
+            to: part(*b),
+            about: format!("{} to {}", clock(*a), clock(*b)),
+        })
+        .collect();
+    let mut artists: Vec<(&str, f64)> = minutes.into_iter().filter(|(_, m)| *m >= 0.5).collect();
+    artists.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let artists = artists.into_iter().take(8).map(|(a, m)| (a.to_string(), format!("{m:.0} min"))).collect();
+
     let mut d = Drawing { out: String::new(), y: 26.0 };
     let stages = pieces("sleep_stage");
     d.band("Sleep", if stages.is_empty() { &[] } else { &stages });
@@ -209,6 +241,7 @@ pub async fn show(State(app): State<App>, Path(date): Path<NaiveDate>) -> Result
     let places = pieces("place");
     d.band("Places", &places);
     d.band("Activity", &pieces("activity"));
+    d.band("Music", &music);
     d.line("Heart rate", &beats);
     d.bars("Steps", &quarters);
     let height = d.y;
@@ -272,6 +305,7 @@ pub async fn show(State(app): State<App>, Path(date): Path<NaiveDate>) -> Result
         after: (date < today).then(|| date + Days::new(1)),
         svg,
         places,
+        artists,
         notes,
     };
     Ok(Html(page.render()?))

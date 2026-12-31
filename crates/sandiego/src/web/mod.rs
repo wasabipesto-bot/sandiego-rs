@@ -18,12 +18,12 @@ use sandiego_core::{
     config::{Config, Vehicle},
     db::READER,
 };
-use sandiego_sources::oura::OuraApp;
+use sandiego_sources::oauth::OAuthApp;
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::Notify;
 
 #[derive(Clone)]
@@ -32,17 +32,20 @@ pub struct App {
     /// Logs in as the read-only account. Everything the API returns comes through here.
     pub reader: Option<PgPool>,
     pub access: Option<Arc<auth::Access>>,
-    pub ring: Option<Ring>,
+    pub services: Services,
     pub tz: chrono_tz::Tz,
     pub public_url: Option<Arc<str>>,
     pub glass: f64,
     pub vehicles: Arc<[Vehicle]>,
 }
 
-/// Signing in to Oura, and waking its connector afterwards.
+/// Services that can be connected here, by name.
+pub type Services = BTreeMap<&'static str, SignIn>;
+
+/// Signing in to a service, and waking its connector afterwards.
 #[derive(Clone)]
-pub struct Ring {
-    pub app: OuraApp,
+pub struct SignIn {
+    pub app: OAuthApp,
     pub kick: Arc<Notify>,
 }
 
@@ -72,7 +75,7 @@ pub async fn router(
     config: Config,
     pool: PgPool,
     reader_password: Option<String>,
-    ring: Option<Ring>,
+    services: Services,
 ) -> Result<Router> {
     let reader = match reader_password {
         Some(password) => {
@@ -97,7 +100,7 @@ pub async fn router(
         pool,
         reader,
         access: config.access.map(|a| Arc::new(auth::Access::new(a))),
-        ring,
+        services,
         tz: config.timezone,
         public_url: config.public_url.map(|u| u.trim_end_matches('/').into()),
         glass: config.water_glass_oz,
@@ -112,8 +115,8 @@ pub async fn router(
         .route("/day/{date}", get(day::show))
         .route("/miles", get(miles::show).post(miles::add))
         .route("/status", get(pages::status))
-        .route("/connect/oura", get(pages::connect_oura))
-        .route("/connect/oura/callback", get(pages::connected_oura))
+        .route("/connect/{service}", get(pages::connect))
+        .route("/connect/{service}/callback", get(pages::connected))
         .layer(middleware::from_fn_with_state(app.clone(), auth::same_site))
         .layer(middleware::from_fn_with_state(app.clone(), auth::require_access));
     let api = Router::new()

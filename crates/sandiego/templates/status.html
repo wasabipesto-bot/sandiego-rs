@@ -15,9 +15,9 @@
 {% if let Some(error) = &c.last_error %}<tr><td colspan="5" class="detail">{{ error }}</td></tr>{% endif %}
 {% endfor %}
 </tbody></table></div>{% endif %}
-{% if let Some(connected) = oura %}
-<p>{% if *connected %}Oura is connected. <a href="/connect/oura">Sign in again</a>{% else %}<a class="button" href="/connect/oura">Connect Oura</a>{% endif %}</p>
-{% endif %}
+{% for s in services %}
+<p>{% if s.2 %}{{ s.1 }} is connected. <a href="/connect/{{ s.0 }}">Sign in again</a>{% else %}<a class="button" href="/connect/{{ s.0 }}">Connect {{ s.1 }}</a>{% endif %}</p>
+{% endfor %}
 <h2>Metrics</h2>
 <div class="scroll"><table>
 <thead><tr><th>Metric</th><th>Category</th><th class="n">Latest</th><th>Latest day</th><th>First day</th><th class="n">Days</th><th>Source</th></tr></thead>
