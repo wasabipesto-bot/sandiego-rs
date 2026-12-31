@@ -83,13 +83,16 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * 6_371_000.0 * h.sqrt().asin()
 }
 
-/// Your own names win, the smallest matching place first; then Google's guess at home and work.
+/// Your own names win: the smallest place that contains the point, and the nearest of several equally small ones.
+/// So a building beats the campus around it, and a shop beats its neighbour. Then Google's guess at home and work.
 fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> String {
     let near = at.and_then(|at| {
         places
             .iter()
-            .filter(|p| meters(at, (p.latitude, p.longitude)) <= p.radius_m)
-            .min_by(|a, b| a.radius_m.total_cmp(&b.radius_m))
+            .map(|p| (p, meters(at, (p.latitude, p.longitude))))
+            .filter(|(p, distance)| *distance <= p.radius_m)
+            .min_by(|(a, x), (b, y)| a.radius_m.total_cmp(&b.radius_m).then(x.total_cmp(y)))
+            .map(|(p, _)| p)
     });
     if let Some(p) = near {
         return p.name.clone();
@@ -290,6 +293,22 @@ mod tests {
         assert_eq!(out.drive.iter().map(|s| s.value).sum::<f64>(), 10.0);
         assert!(out.walk.iter().all(|s| s.value == 0.0));
         assert_eq!(parse(&export.semantic_segments, &[]).places[1].label, UNNAMED);
+    }
+
+    #[test]
+    fn the_nearest_of_the_smallest_places_wins() {
+        let place = |name: &str, latitude: f64, radius_m: f64| Place {
+            name: name.into(),
+            latitude,
+            longitude: -75.0,
+            radius_m,
+        };
+        // The two shops are about 67 m apart, inside each other's circles.
+        let places = [place("Campus", 40.0, 1200.0), place("Pizza", 40.0, 100.0), place("Grocer", 40.0006, 100.0)];
+        assert_eq!(name(Some((40.0006, -75.0)), None, &places), "Grocer");
+        assert_eq!(name(Some((40.0001, -75.0)), None, &places), "Pizza");
+        assert_eq!(name(Some((40.005, -75.0)), Some("WORK"), &places), "Campus");
+        assert_eq!(name(Some((40.05, -75.0)), Some("WORK"), &places), "Work");
     }
 
     #[test]
