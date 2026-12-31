@@ -1,6 +1,10 @@
 use super::{App, Failure};
 use askama::Template;
-use axum::{extract::State, http::header, response::Html, response::IntoResponse};
+use axum::{
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Redirect},
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use std::fmt::Write;
 
@@ -31,6 +35,8 @@ struct Status {
     connectors: Vec<Connector>,
     metrics: Vec<Coverage>,
     waiting: i64,
+    /// Whether Oura can be connected here, and whether it is.
+    oura: Option<bool>,
     version: &'static str,
 }
 
@@ -64,13 +70,58 @@ pub async fn status(State(app): State<App>) -> Result<Html<String>, Failure> {
                 (array_agg(d.value ORDER BY d.day DESC))[1] AS latest,
                 (SELECT s.name FROM source s WHERE s.id = (array_agg(d.source_id ORDER BY d.day DESC))[1]) AS source
          FROM metric m LEFT JOIN daily d ON d.metric_id = m.id AND d.stat = m.daily_stats[1]
-         GROUP BY m.id ORDER BY m.category, m.name",
+         GROUP BY m.id HAVING count(d.day) > 0 ORDER BY m.category, m.name",
     )
     .fetch_all(&app.pool)
     .await?;
     let waiting = sqlx::query_scalar("SELECT count(*) FROM dirty_day").fetch_one(&app.pool).await?;
-    let page = Status { connectors, metrics, waiting, version: env!("CARGO_PKG_VERSION") };
+    let connected: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM connector_secret WHERE connector = 'oura')")
+        .fetch_one(&app.pool)
+        .await?;
+    let oura = app.ring.is_some().then_some(connected);
+    let page = Status { connectors, metrics, waiting, oura, version: env!("CARGO_PKG_VERSION") };
     Ok(Html(page.render()?))
+}
+
+const STATE_COOKIE: &str = "sandiego_oura_state";
+
+/// Send the browser to Oura, remembering a random value that must come back with it.
+pub async fn connect_oura(State(app): State<App>) -> Result<impl IntoResponse, Failure> {
+    let ring = app.ring.as_ref().ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "Oura is not set up"))?;
+    let state: String = std::iter::repeat_with(rand::random::<u8>).take(16).map(|b| format!("{b:02x}")).collect();
+    let cookie = format!("{STATE_COOKIE}={state}; Path=/connect; Max-Age=600; HttpOnly; Secure; SameSite=Lax");
+    Ok(([(header::SET_COOKIE, cookie)], Redirect::to(&ring.app.authorize_url(&state)?)))
+}
+
+#[derive(serde::Deserialize)]
+pub struct Returned {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+pub async fn connected_oura(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(q): Query<Returned>,
+) -> Result<Redirect, Failure> {
+    let ring = app.ring.as_ref().ok_or_else(|| Failure::new(StatusCode::NOT_FOUND, "Oura is not set up"))?;
+    let refuse = |why: &str| Failure::new(StatusCode::BAD_REQUEST, why);
+    let cookies = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let sent = cookies.split("; ").find_map(|c| c.strip_prefix(STATE_COOKIE)?.strip_prefix('='));
+    if q.state.is_none() || q.state.as_deref() != sent {
+        return Err(refuse("this sign-in did not start here, or took too long; press Connect again"));
+    }
+    if let Some(e) = q.error {
+        return Err(refuse(&format!("Oura said: {e}")));
+    }
+    let code = q.code.ok_or_else(|| refuse("Oura sent no code"))?;
+    ring.app.connect(&app.pool, &code).await.map_err(|e| {
+        tracing::error!("connecting Oura: {e:#}");
+        Failure::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+    })?;
+    ring.kick.notify_one();
+    Ok(Redirect::to("/status"))
 }
 
 pub async fn healthz(State(app): State<App>) -> Result<&'static str, Failure> {

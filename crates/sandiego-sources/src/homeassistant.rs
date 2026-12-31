@@ -1,5 +1,5 @@
 //! Home Assistant's recorder history. It keeps about ten days, which is how long an outage can last without loss.
-use crate::{Connector, Polled};
+use crate::{Connector, Feed, Polled};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -19,20 +19,27 @@ const FIRST_LOOKBACK: Duration = Duration::days(10);
 const SLEEP_MERGE: Duration = Duration::minutes(60);
 const NIGHT_MIN: Duration = Duration::hours(3);
 
-pub struct HomeAssistantConnector {
-    config: HomeAssistant,
+/// Talks to one Home Assistant server.
+#[derive(Clone)]
+pub struct Client {
+    url: String,
     token: String,
-    tz: Tz,
-    pool: PgPool,
     http: reqwest::Client,
 }
 
+pub struct HomeAssistantConnector {
+    config: HomeAssistant,
+    client: Client,
+    tz: Tz,
+    pool: PgPool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
-struct Row {
-    state: String,
-    last_changed: DateTime<Utc>,
+pub(crate) struct Row {
+    pub state: String,
+    pub last_changed: DateTime<Utc>,
     #[serde(default)]
-    attributes: serde_json::Value,
+    pub attributes: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,14 +49,14 @@ struct Current {
     attributes: serde_json::Value,
 }
 
-impl HomeAssistantConnector {
-    pub fn new(config: HomeAssistant, token: String, tz: Tz, pool: PgPool) -> Result<Self> {
+impl Client {
+    pub fn new(url: &str, token: String) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?;
-        Ok(Self { config, token, tz, pool, http })
+        Ok(Self { url: url.trim_end_matches('/').to_string(), token, http })
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
-        let url = format!("{}{path}", self.config.url.trim_end_matches('/'));
+        let url = format!("{}{path}", self.url);
         let response = self.http.get(url).bearer_auth(&self.token).query(query).send().await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Home Assistant rejected the access token");
@@ -77,6 +84,24 @@ impl HomeAssistantConnector {
         Ok(lists.pop().unwrap_or_default())
     }
 
+    pub async fn exists(&self, entity: &str) -> Result<bool> {
+        let states: Vec<Current> = self.get("/api/states", &[]).await?;
+        Ok(states.iter().any(|s| s.entity_id == entity))
+    }
+
+    /// Call a notify service, such as `mobile_app_pixel`.
+    pub async fn notify(&self, service: &str, message: &serde_json::Value) -> Result<()> {
+        let url = format!("{}/api/services/notify/{service}", self.url);
+        self.http.post(url).bearer_auth(&self.token).json(message).send().await?.error_for_status()?;
+        Ok(())
+    }
+}
+
+impl HomeAssistantConnector {
+    pub fn new(config: HomeAssistant, client: Client, tz: Tz, pool: PgPool) -> Self {
+        Self { config, client, tz, pool }
+    }
+
     /// Newest stored sample of a metric from this source.
     async fn last_sample(&self, metric: i32, source: i16) -> Result<Option<DateTime<Utc>>> {
         Ok(sqlx::query_scalar("SELECT max(ts) FROM sample WHERE metric_id = $1 AND source_id = $2")
@@ -100,7 +125,7 @@ impl HomeAssistantConnector {
                 let (metric, unit) = write::metric(&self.pool, metric).await?;
                 let last = self.last_sample(metric, source).await?;
                 let from = last.map_or(now - FIRST_LOOKBACK, |t| t - Duration::seconds(1));
-                rows = self.history(&e.id, from, now, false).await?;
+                rows = self.client.history(&e.id, from, now, false).await?;
                 let hold = Duration::seconds((max_hold_hours * 3600.0).clamp(1.0, 86_399.0) as i64);
                 let mut samples = readings(&rows, last, now, hold);
                 let given = units.get(&e.id).map_or(unit.as_str(), String::as_str);
@@ -117,11 +142,41 @@ impl HomeAssistantConnector {
                     Some(t) => start_of(self.tz, date_of(self.tz, t) - chrono::Days::new(1)),
                     None => now - FIRST_LOOKBACK,
                 };
-                rows = self.history(&e.id, from, now, false).await?;
+                rows = self.client.history(&e.id, from, now, false).await?;
                 let Some(first) = rows.first().map(|r| r.last_changed.max(from)) else { return Ok((0, None)) };
                 let samples = increments(&rows, self.tz, *max_per_minute);
                 tx = self.pool.begin().await?;
                 write::replace_samples(&mut tx, self.tz, metric, source, first, &samples).await?
+            }
+            Mode::Tap { metric } => {
+                let (metric, _) = write::metric(&self.pool, metric).await?;
+                let manual = write::source_id(&self.pool, "manual").await?;
+                rows = self.client.history(&e.id, now - Duration::days(2), now, false).await?;
+                tx = self.pool.begin().await?;
+                // Inserted once and never revived: a tap undone in the web app must not come back from history.
+                let seen = sqlx::query_scalar::<_, Option<String>>(
+                    "SELECT cursor->>$1 FROM connector_state WHERE connector = $2",
+                )
+                .bind(&e.id)
+                .bind(SOURCE)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten()
+                .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
+                .map(|t| t.to_utc());
+                let fresh: Vec<Sample> = taps(&rows).into_iter().filter(|s| seen.is_none_or(|t| s.ts > t)).collect();
+                if let Some(newest) = fresh.iter().map(|s| s.ts).max() {
+                    sqlx::query(
+                        "INSERT INTO connector_state (connector, cursor) VALUES ($1, jsonb_build_object($2::text, $3::text))
+                         ON CONFLICT (connector) DO UPDATE SET cursor = connector_state.cursor || excluded.cursor",
+                    )
+                    .bind(SOURCE)
+                    .bind(&e.id)
+                    .bind(newest.to_rfc3339())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                write::upsert_samples(&mut tx, self.tz, metric, manual, &fresh).await?
             }
             Mode::SleepSegment => {
                 let last: Option<DateTime<Utc>> =
@@ -130,7 +185,7 @@ impl HomeAssistantConnector {
                         .fetch_one(&self.pool)
                         .await?;
                 let from = last.map_or(now - FIRST_LOOKBACK, |t| t - Duration::days(2)).max(now - FIRST_LOOKBACK);
-                rows = self.history(&e.id, from, now, true).await?;
+                rows = self.client.history(&e.id, from, now, true).await?;
                 let spans = nights(&rows, self.tz);
                 tx = self.pool.begin().await?;
                 match spans.first().map(|s| s.start) {
@@ -150,7 +205,7 @@ impl HomeAssistantConnector {
                 .fetch_one(&self.pool)
                         .await?;
                 let from = last.map_or(now - FIRST_LOOKBACK, |t| t - Duration::seconds(1));
-                rows = self.history(&e.id, from, now, false).await?;
+                rows = self.client.history(&e.id, from, now, false).await?;
                 tx = self.pool.begin().await?;
                 write::upsert_spans(&mut tx, self.tz, source, &stretches(&rows, last, now, kind, labels)).await?
             }
@@ -170,12 +225,12 @@ impl Connector for HomeAssistantConnector {
 
     async fn poll(&mut self) -> Result<Polled> {
         let now = Utc::now();
-        let states: Vec<Current> = self.get("/api/states", &[]).await.context("reading current states")?;
+        let states: Vec<Current> = self.client.get("/api/states", &[]).await.context("reading current states")?;
         let units: HashMap<String, String> = states
             .iter()
             .filter_map(|s| Some((s.entity_id.clone(), s.attributes.get("unit_of_measurement")?.as_str()?.to_string())))
             .collect();
-        let mut out = Polled { changed: 0, newest: None, warnings: Vec::new() };
+        let mut out = Polled { changed: 0, newest: None, warnings: Vec::new(), feeds: Vec::new() };
         for e in &self.config.entities {
             if !states.iter().any(|s| s.entity_id == e.id) {
                 out.warnings.push(format!("{} does not exist in Home Assistant", e.id));
@@ -185,6 +240,16 @@ impl Connector for HomeAssistantConnector {
                 Ok((changed, newest)) => {
                     out.changed += changed;
                     out.newest = out.newest.max(newest);
+                    if let Some(quiet_hours) = e.quiet_hours {
+                        let named = states.iter().find(|s| s.entity_id == e.id);
+                        let name = named.and_then(|s| s.attributes.get("friendly_name")?.as_str());
+                        out.feeds.push(Feed {
+                            key: e.id.clone(),
+                            name: name.unwrap_or(&e.id).to_string(),
+                            last_data: newest,
+                            quiet_hours,
+                        });
+                    }
                 }
                 Err(err) => out.warnings.push(format!("{}: {err:#}", e.id)),
             }
@@ -196,7 +261,7 @@ impl Connector for HomeAssistantConnector {
     }
 }
 
-fn convert(value: f64, from: &str, to: &str) -> Result<f64> {
+pub(crate) fn convert(value: f64, from: &str, to: &str) -> Result<f64> {
     Ok(match (from, to) {
         (a, b) if a == b => value,
         ("°C", "°F") => value * 9.0 / 5.0 + 32.0,
@@ -217,7 +282,7 @@ fn since(rows: &[Row], last: Option<DateTime<Utc>>) -> Vec<&Row> {
 }
 
 /// Each reading holds until the next row (whatever it says) or `now`, at most `hold`.
-fn readings(rows: &[Row], last: Option<DateTime<Utc>>, now: DateTime<Utc>, hold: Duration) -> Vec<Sample> {
+pub(crate) fn readings(rows: &[Row], last: Option<DateTime<Utc>>, now: DateTime<Utc>, hold: Duration) -> Vec<Sample> {
     let rows = since(rows, last);
     let mut out = Vec::new();
     for (i, r) in rows.iter().enumerate() {
@@ -231,7 +296,7 @@ fn readings(rows: &[Row], last: Option<DateTime<Utc>>, now: DateTime<Utc>, hold:
 
 /// Turn a counter that restarts daily into increases. A drop is the restart if it is the first since midnight or
 /// halves the count, at most once a day; any other drop is a sync correction and is ignored.
-fn increments(rows: &[Row], tz: Tz, max_per_minute: f64) -> Vec<Sample> {
+pub(crate) fn increments(rows: &[Row], tz: Tz, max_per_minute: f64) -> Vec<Sample> {
     let mut out = Vec::new();
     let mut previous: Option<(DateTime<Utc>, f64)> = None;
     let mut restarted: Option<NaiveDate> = None;
@@ -266,6 +331,21 @@ fn increments(rows: &[Row], tz: Tz, max_per_minute: f64) -> Vec<Sample> {
         }
         previous = Some((r.last_changed, value));
     }
+    out
+}
+
+/// Rows of a tap helper: `<value> <time>`. The time makes every tap a change, even with the same value twice.
+fn taps(rows: &[Row]) -> Vec<Sample> {
+    let mut out: Vec<Sample> = rows
+        .iter()
+        .filter_map(|r| {
+            let (value, at) = r.state.split_once(' ')?;
+            let ts = DateTime::parse_from_rfc3339(at.trim()).ok()?.to_utc();
+            Some(Sample { ts, width_s: None, value: value.parse().ok()? })
+        })
+        .collect();
+    out.sort_by_key(|s| s.ts);
+    out.dedup_by_key(|s| s.ts);
     out
 }
 
@@ -315,7 +395,7 @@ fn nights(rows: &[Row], tz: Tz) -> Vec<NewSpan> {
         .collect()
 }
 
-fn stretches(
+pub(crate) fn stretches(
     rows: &[Row],
     last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
@@ -446,6 +526,18 @@ mod tests {
         let labels = BTreeMap::from([("on".to_string(), "phone".to_string())]);
         let out = stretches(&rows, None, t("2026-06-01T11:01:00-04:00"), "screen", &labels);
         assert_eq!(out.iter().map(|s| (s.end - s.start).num_minutes()).collect::<Vec<_>>(), [5, 1]);
+    }
+
+    #[test]
+    fn taps_carry_their_own_time() {
+        let rows = [
+            row("2026-06-01T10:00:01-04:00", "unknown"),
+            row("2026-06-01T10:00:01-04:00", "3 2026-06-01T10:00:00.5-04:00"),
+            row("2026-06-02T08:00:00-04:00", "3 2026-06-01T10:00:00.5-04:00"), // restored after a restart
+        ];
+        let out = taps(&rows);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].value, out[0].ts), (3.0, t("2026-06-01T10:00:00.5-04:00")));
     }
 
     #[test]

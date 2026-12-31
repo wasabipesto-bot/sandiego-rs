@@ -6,9 +6,10 @@ Your personal data in one place you control: sleep, steps, heart rate, climate, 
 
 One program, `sandiego`, does everything:
 
-- **Connectors** poll each source on their own schedule and catch up after an outage. Home Assistant is the first.
+- **Connectors** poll Home Assistant and Oura, each on its own schedule, and catch up after an outage.
 - **A daily rebuild** turns readings into one value per day and one per five minutes, always from the original data. When several sources cover a day, the best-ranked one with reasonable coverage wins.
-- **A web page** shows what each source last delivered.
+- **A small web app** logs mood and water in one tap, and shows recent days and the state of each source.
+- **Phone notifications** ask for a mood, and tell you once when a source has gone quiet.
 - **A read-only API** serves other programs, including plain SQL.
 
 Two rules hold throughout. A day runs from midnight to midnight in your home time zone, except that sleep belongs to the day you wake up. And missing data is never stored as zero.
@@ -33,6 +34,39 @@ The web page only accepts visitors who come through the Cloudflare Access applic
 | `just run token create NAME --scope read` | Make an API token, shown once |
 | `just run rebuild` | Recompute every day from the stored readings |
 | `just load-legacy FILE` then `just run migrate-legacy` | Bring over the Python version's data and print a comparison |
+
+## Oura
+
+1. Create an application at [cloud.ouraring.com](https://cloud.ouraring.com/oauth/applications) with the redirect address `<public_url>/connect/oura/callback`.
+2. Put its ID and secret in `.env`, and `public_url` and an `[oura]` section in `config.toml`.
+3. Press **Connect Oura** on the status page. The whole history is loaded first.
+
+## Mood prompts
+
+With a `[phone]` section, Sandiego sends a notification with three buttons at the times you choose. Android tells Home Assistant which one you tapped, and a small automation passes it on. In Home Assistant, create a **Text** helper named `Sandiego mood`, then an automation with this YAML:
+
+```yaml
+alias: Sandiego mood tap
+mode: queued
+triggers:
+  - trigger: event
+    event_type: mobile_app_notification_action
+conditions:
+  - condition: template
+    value_template: "{{ trigger.event.data.action.startswith('SANDIEGO_MOOD_') }}"
+actions:
+  - action: input_text.set_value
+    target:
+      entity_id: input_text.sandiego_mood
+    data:
+      value: "{{ trigger.event.data.action[-1] }} {{ trigger.event.time_fired.isoformat() }}"
+```
+
+Sandiego reads the helper's history, so taps survive if it was down. No prompt is sent until the helper exists.
+
+## Filling old gaps
+
+If Prometheus scrapes Home Assistant, `sandiego import prometheus --from 2026-01-01 --to 2026-02-01` shows what it could fill in, and `--apply` keeps it. The `[prometheus]` section of the config says which series feed which metrics. Live Home Assistant data wins where both exist.
 
 ## Charts
 

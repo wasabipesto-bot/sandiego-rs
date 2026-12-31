@@ -8,6 +8,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("manual", "Entered by hand"),
     ("oura", "Oura"),
     ("homeassistant", "Home Assistant"),
+    ("prometheus", "Home Assistant, via Prometheus"),
     ("ha_history", "Home Assistant, 15-minute history"),
     ("fitbit", "Fitbit"),
     ("google_fit", "Google Fit"),
@@ -31,7 +32,8 @@ fn metric(key: &str, name: &str, unit: &str, category: &str, stats: &[&str], sou
 
 fn spans(mut m: MetricDef, kind: &str, label: &str) -> MetricDef {
     m.span_kind = Some(kind.into());
-    m.span_label = Some(label.into());
+    // An empty label counts every span of the kind.
+    m.span_label = (!label.is_empty()).then(|| label.into());
     m
 }
 
@@ -51,8 +53,10 @@ fn about(mut m: MetricDef, text: &str) -> MetricDef {
 }
 
 pub fn builtin() -> Vec<MetricDef> {
-    let body = &["manual", "oura", "fitbit", "homeassistant", "ha_history", "google_fit"];
-    let home = &["manual", "homeassistant", "ha_history"];
+    let body = &["manual", "oura", "fitbit", "homeassistant", "prometheus", "ha_history", "google_fit"];
+    let home = &["manual", "homeassistant", "prometheus", "ha_history"];
+    let ring = &["manual", "oura"];
+    let hand = &["manual"];
     let mut all = vec![
         fast(about(
             metric("steps", "Steps", "steps", "body", &["sum"], body),
@@ -85,14 +89,34 @@ pub fn builtin() -> Vec<MetricDef> {
         fast(metric("desktop_time", "Desktop in use", "h", "devices", &["hours"], home)),
         fast(metric("tv_time", "TV on", "h", "devices", &["hours"], home)),
     ];
-    for (key, name, label) in [
-        ("sleep_deep", "Deep sleep", "deep"),
-        ("sleep_light", "Light sleep", "light"),
-        ("sleep_rem", "REM sleep", "rem"),
-        ("sleep_awake", "Awake in bed", "awake"),
+    // Whole-night totals from the source, not sums of stage spans: a stage before midnight belongs to the next day.
+    for (key, name) in [
+        ("sleep_deep", "Deep sleep"),
+        ("sleep_light", "Light sleep"),
+        ("sleep_rem", "REM sleep"),
+        ("sleep_awake", "Awake in bed"),
     ] {
-        all.push(night(spans(metric(key, name, "h", "sleep", &["hours"], body), "sleep_stage", label)));
+        all.push(metric(key, name, "h", "sleep", &["hours"], body));
     }
+    for (key, name, unit, category, text) in [
+        ("sleep_score", "Sleep score", "points", "sleep", "Oura's score, 1 to 100."),
+        ("sleep_efficiency", "Sleep efficiency", "%", "sleep", "Share of time in bed spent asleep."),
+        ("sleep_latency", "Time to fall asleep", "min", "sleep", ""),
+        ("breathing_rate", "Breathing rate in sleep", "breaths/min", "body", ""),
+        ("resting_heart_rate", "Resting heart rate", "bpm", "body", "Lowest during the night."),
+        ("readiness_score", "Readiness score", "points", "body", "Oura's score, 1 to 100."),
+        ("skin_temperature_change", "Skin temperature change", "°C", "body", "Difference from your own baseline."),
+        ("blood_oxygen", "Blood oxygen in sleep", "%", "body", ""),
+        ("stress_high", "High stress", "h", "body", "Time in Oura's high stress zone."),
+        ("recovery_high", "High recovery", "h", "body", "Time in Oura's high recovery zone."),
+        ("activity_score", "Activity score", "points", "activity", "Oura's score, 1 to 100."),
+        ("active_calories", "Active calories", "kcal", "activity", ""),
+    ] {
+        all.push(about(metric(key, name, unit, category, &["mean"], ring), text));
+    }
+    all.push(about(metric("mood", "Mood", "of 3", "wellbeing", &["mean", "count"], hand), "1 bad, 2 okay, 3 good."));
+    all.push(metric("water", "Water", "fl oz", "wellbeing", &["sum"], hand));
+    all.push(spans(metric("workout_time", "Workouts", "h", "activity", &["hours", "count"], ring), "workout", ""));
     for (key, name, label) in [("time_home", "Time at home", "Home"), ("time_work", "Time at work", "Work")] {
         all.push(spans(metric(key, name, "h", "places", &["hours"], home), "place", label));
     }

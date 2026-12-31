@@ -66,11 +66,29 @@ fn verify(token: &str, key: &DecodingKey, config: &config::Access) -> Result<()>
 }
 
 pub async fn require_access(State(app): State<App>, request: Request, next: Next) -> Result<Response, Failure> {
+    // For looking at pages while developing. Not compiled into release builds.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SANDIEGO_DEV_OPEN").is_some() {
+        return Ok(next.run(request).await);
+    }
     let refused = Failure::new(StatusCode::FORBIDDEN, "open this page through its public address and sign in");
     let Some(access) = &app.access else { return Err(refused) };
     if let Err(e) = access.check(request.headers()).await {
         tracing::warn!("page refused: {e:#}");
         return Err(refused);
+    }
+    Ok(next.run(request).await)
+}
+
+/// Forms may only be sent from our own pages. The Access cookie rides along with requests from other sites too, so
+/// without this any page you visit could log entries in your name.
+pub async fn same_site(State(app): State<App>, request: Request, next: Next) -> Result<Response, Failure> {
+    if request.method().is_safe() {
+        return Ok(next.run(request).await);
+    }
+    let origin = request.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if origin.is_none() || origin != app.public_url.as_deref() {
+        return Err(Failure::new(StatusCode::FORBIDDEN, "this form was not sent from Sandiego's own address"));
     }
     Ok(next.run(request).await)
 }

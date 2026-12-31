@@ -2,11 +2,18 @@ mod web;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use sandiego_core::{config::Config, db, legacy, rebuild, tokens};
-use sandiego_sources::homeassistant::HomeAssistantConnector;
+use sandiego_core::{
+    config::{Config, Mode},
+    db, legacy, rebuild, tokens,
+};
+use sandiego_sources::{
+    homeassistant::{Client, HomeAssistantConnector},
+    oura::{self, OuraApp, OuraConnector},
+    phone, prometheus,
+};
 use sqlx::PgPool;
-use std::{path::PathBuf, time::Duration};
-use tokio::sync::watch;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{Notify, watch};
 
 /// Your personal data, in one place you control.
 #[derive(Parser)]
@@ -31,6 +38,11 @@ enum Command {
     Rebuild,
     /// Copy the Python version's data from the `legacy` schema and print a comparison.
     MigrateLegacy,
+    /// Fill in old data from a file or another store. Shows what it would do unless --apply is given.
+    Import {
+        #[command(subcommand)]
+        command: ImportCommand,
+    },
     /// Manage API tokens.
     Token {
         #[command(subcommand)]
@@ -40,6 +52,22 @@ enum Command {
     Health {
         #[arg(long, default_value = "http://127.0.0.1:5922/healthz")]
         url: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCommand {
+    /// Old Home Assistant values kept in Prometheus, for whole local days.
+    Prometheus {
+        #[arg(long)]
+        from: chrono::NaiveDate,
+        #[arg(long)]
+        to: chrono::NaiveDate,
+        /// Limit to these metrics or span kinds (`sleep` for nights); repeatable.
+        #[arg(long)]
+        only: Vec<String>,
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -99,6 +127,12 @@ async fn main() -> Result<()> {
             db::migrate(&pool, &config, reader.as_deref()).await?;
             println!("{}", legacy::migrate(&pool, config.timezone).await?);
         }
+        Command::Import { command: ImportCommand::Prometheus { from, to, only, apply } } => {
+            db::migrate(&pool, &config, reader.as_deref()).await?;
+            let settings = config.prometheus.as_ref().context("no [prometheus] section in the config")?;
+            let report = prometheus::import(&pool, settings, config.timezone, from, to, &only, apply).await?;
+            print!("{report}");
+        }
         Command::Token { command } => match command {
             TokenCommand::Create { name, scope } => {
                 let scope = match scope {
@@ -127,18 +161,38 @@ async fn main() -> Result<()> {
 async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std::net::SocketAddr) -> Result<()> {
     let (stop, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
+    let tz = config.timezone;
     if let Some(ha) = config.homeassistant.clone() {
         match env("HOME_ASSISTANT_API_KEY") {
             Ok(token) => {
-                let connector = HomeAssistantConnector::new(ha, token, config.timezone, pool.clone())?;
-                tasks.spawn(sandiego_sources::run(connector, pool.clone(), stopped.clone()));
+                let client = Client::new(&ha.url, token)?;
+                let helper = ha.entities.iter().find(|e| matches!(e.mode, Mode::Tap { .. })).map(|e| e.id.clone());
+                let connector = HomeAssistantConnector::new(ha, client.clone(), tz, pool.clone());
+                tasks.spawn(sandiego_sources::run(connector, pool.clone(), Arc::default(), stopped.clone()));
+                if let Some(settings) = config.phone.clone() {
+                    let url = config.public_url.clone();
+                    tasks.spawn(phone::run(settings, helper, url, client, tz, pool.clone(), stopped.clone()));
+                }
             }
             Err(e) => tracing::warn!("Home Assistant connector is off: {e:#}"),
         }
     }
+    let mut ring = None;
+    if let (Some(settings), Some(url)) = (config.oura.clone(), &config.public_url) {
+        match (env("OURA_CLIENT_ID"), env("OURA_CLIENT_SECRET")) {
+            (Ok(id), Ok(secret)) => {
+                let app = OuraApp::new(id, secret, url)?;
+                let kick = Arc::new(Notify::new());
+                let connector = OuraConnector::new(settings, app.clone(), tz, pool.clone());
+                tasks.spawn(sandiego_sources::run(connector, pool.clone(), kick.clone(), stopped.clone()));
+                ring = Some(web::Ring { app, kick });
+            }
+            _ => tracing::warn!("{} connector is off: OURA_CLIENT_ID and OURA_CLIENT_SECRET are not set", oura::NAME),
+        }
+    }
     tasks.spawn(rebuild_loop(config.clone(), pool.clone(), stopped.clone()));
 
-    let app = web::router(config, pool, reader).await?;
+    let app = web::router(config, pool, reader, ring).await?;
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening on {listen}"))?;
     tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "ready");
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;

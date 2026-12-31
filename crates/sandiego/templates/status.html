@@ -1,14 +1,8 @@
-<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Status · Sandiego</title>
-<link rel="stylesheet" href="/style.css">
-</head>
-<body>
-<header><h1>Sandiego</h1><p>Version {{ version }}{% if waiting > 0 %} · {{ waiting }} days waiting to be rebuilt{% endif %}</p></header>
-<main>
+{% extends "base.html" %}
+{% block title %}Status{% endblock %}
+{% block main %}
+<h1>Status</h1>
+<p class="soft">Version {{ version }}{% if waiting > 0 %} · {{ waiting }} day{% if waiting != 1 %}s{% endif %} waiting to be rebuilt{% endif %}</p>
 <h2>Sources</h2>
 {% if connectors.is_empty() %}<p>No connector has run yet.</p>{% else %}
 <div class="scroll"><table>
@@ -21,6 +15,9 @@
 {% if let Some(error) = &c.last_error %}<tr><td colspan="5" class="detail">{{ error }}</td></tr>{% endif %}
 {% endfor %}
 </tbody></table></div>{% endif %}
+{% if let Some(connected) = oura %}
+<p>{% if *connected %}Oura is connected. <a href="/connect/oura">Sign in again</a>{% else %}<a class="button" href="/connect/oura">Connect Oura</a>{% endif %}</p>
+{% endif %}
 <h2>Metrics</h2>
 <div class="scroll"><table>
 <thead><tr><th>Metric</th><th>Category</th><th class="n">Latest</th><th>Latest day</th><th>First day</th><th class="n">Days</th><th>Source</th></tr></thead>
@@ -31,6 +28,4 @@
 <td class="n">{{ m.days }}</td><td>{% if let Some(s) = &m.source %}{{ s }}{% endif %}</td></tr>
 {% endfor %}
 </tbody></table></div>
-</main>
-</body>
-</html>
+{% endblock %}
