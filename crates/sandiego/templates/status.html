@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status · Sandiego</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><h1>Sandiego</h1><p>Version {{ version }}{% if waiting > 0 %} · {{ waiting }} days waiting to be rebuilt{% endif %}</p></header>
+<main>
+<h2>Sources</h2>
+{% if connectors.is_empty() %}<p>No connector has run yet.</p>{% else %}
+<div class="scroll"><table>
+<thead><tr><th>Source</th><th>State</th><th>Last success</th><th>Newest data</th><th>Last try</th></tr></thead>
+<tbody>
+{% for c in connectors %}
+<tr><td>{{ c.connector }}</td>
+<td>{% if c.last_error.is_some() %}<span class="bad">Problem</span>{% else %}<span class="good">OK</span>{% endif %}</td>
+<td>{{ self.ago(&c.last_success) }}</td><td>{{ self.ago(&c.last_data) }}</td><td>{{ self.ago(&c.last_attempt) }}</td></tr>
+{% if let Some(error) = &c.last_error %}<tr><td colspan="5" class="detail">{{ error }}</td></tr>{% endif %}
+{% endfor %}
+</tbody></table></div>{% endif %}
+<h2>Metrics</h2>
+<div class="scroll"><table>
+<thead><tr><th>Metric</th><th>Category</th><th class="n">Latest</th><th>Latest day</th><th>First day</th><th class="n">Days</th><th>Source</th></tr></thead>
+<tbody>
+{% for m in metrics %}
+<tr><td>{{ m.name }}</td><td>{{ m.category }}</td><td class="n">{% if m.latest.is_some() %}{{ self.number(&m.latest) }} {{ m.unit }}{% endif %}</td>
+<td>{% if let Some(d) = &m.last_day %}{{ d }}{% endif %}</td><td>{% if let Some(d) = &m.first_day %}{{ d }}{% endif %}</td>
+<td class="n">{{ m.days }}</td><td>{% if let Some(s) = &m.source %}{{ s }}{% endif %}</td></tr>
+{% endfor %}
+</tbody></table></div>
+</main>
+</body>
+</html>

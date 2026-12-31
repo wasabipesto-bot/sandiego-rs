@@ -1,0 +1,72 @@
+//! Connectors: each one polls its source on its own schedule and cannot stop the others.
+pub mod homeassistant;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use std::{future::Future, time::Duration};
+use tokio::sync::watch;
+
+pub struct Polled {
+    /// Rows added, changed or removed.
+    pub changed: usize,
+    /// Time of the newest data seen, whether or not it was new.
+    pub newest: Option<DateTime<Utc>>,
+    /// Problems that did not stop the poll, such as one missing entity.
+    pub warnings: Vec<String>,
+}
+
+pub trait Connector: Send + 'static {
+    fn name(&self) -> &'static str;
+    fn interval(&self) -> Duration;
+    fn poll(&mut self) -> impl Future<Output = Result<Polled>> + Send;
+}
+
+/// Poll forever, recording the outcome. Errors back off up to an hour. Returns when `stop` changes.
+pub async fn run<C: Connector>(mut connector: C, pool: PgPool, mut stop: watch::Receiver<bool>) {
+    let name = connector.name();
+    let mut failures = 0u32;
+    loop {
+        let result = connector.poll().await;
+        let wait = match &result {
+            Ok(p) => {
+                failures = 0;
+                tracing::info!(connector = name, changed = p.changed, warnings = ?p.warnings, "polled");
+                connector.interval()
+            }
+            Err(e) => {
+                failures += 1;
+                tracing::warn!(connector = name, failures, "poll failed: {e:#}");
+                (connector.interval() * 2u32.pow(failures.min(6) - 1)).min(Duration::from_secs(3600))
+            }
+        };
+        if let Err(e) = record(&pool, name, &result).await {
+            tracing::error!(connector = name, "could not record state: {e:#}");
+        }
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+async fn record(pool: &PgPool, name: &str, result: &Result<Polled>) -> Result<()> {
+    let (ok, newest, error) = match result {
+        Ok(p) => (true, p.newest, (!p.warnings.is_empty()).then(|| p.warnings.join("; "))),
+        Err(e) => (false, None, Some(format!("{e:#}"))),
+    };
+    sqlx::query(
+        "INSERT INTO connector_state (connector, last_attempt, last_success, last_data, last_error)
+         VALUES ($1, now(), CASE WHEN $2 THEN now() END, $3, $4)
+         ON CONFLICT (connector) DO UPDATE SET last_attempt = excluded.last_attempt,
+             last_success = coalesce(excluded.last_success, connector_state.last_success),
+             last_data = greatest(excluded.last_data, connector_state.last_data), last_error = excluded.last_error",
+    )
+    .bind(name)
+    .bind(ok)
+    .bind(newest)
+    .bind(error)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

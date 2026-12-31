@@ -1,0 +1,163 @@
+//! The built-in metrics and sources. `config.toml` can add to them.
+use crate::{config::MetricDef, rollup::known_stat};
+use anyhow::{Result, ensure};
+use sqlx::PgPool;
+use std::collections::HashMap;
+
+pub const SOURCES: &[(&str, &str)] = &[
+    ("manual", "Entered by hand"),
+    ("oura", "Oura"),
+    ("homeassistant", "Home Assistant"),
+    ("ha_history", "Home Assistant, 15-minute history"),
+    ("fitbit", "Fitbit"),
+    ("google_fit", "Google Fit"),
+];
+
+fn metric(key: &str, name: &str, unit: &str, category: &str, stats: &[&str], sources: &[&str]) -> MetricDef {
+    MetricDef {
+        key: key.into(),
+        name: name.into(),
+        unit: unit.into(),
+        category: category.into(),
+        stats: stats.iter().map(|s| (*s).into()).collect(),
+        span_kind: None,
+        span_label: None,
+        whole_night: false,
+        intraday: false,
+        description: String::new(),
+        sources: sources.iter().map(|s| (*s).into()).collect(),
+    }
+}
+
+fn spans(mut m: MetricDef, kind: &str, label: &str) -> MetricDef {
+    m.span_kind = Some(kind.into());
+    m.span_label = Some(label.into());
+    m
+}
+
+fn night(mut m: MetricDef) -> MetricDef {
+    m.whole_night = true;
+    m
+}
+
+fn fast(mut m: MetricDef) -> MetricDef {
+    m.intraday = true;
+    m
+}
+
+fn about(mut m: MetricDef, text: &str) -> MetricDef {
+    m.description = text.into();
+    m
+}
+
+pub fn builtin() -> Vec<MetricDef> {
+    let body = &["manual", "oura", "fitbit", "homeassistant", "ha_history", "google_fit"];
+    let home = &["manual", "homeassistant", "ha_history"];
+    let mut all = vec![
+        fast(about(
+            metric("steps", "Steps", "steps", "body", &["sum"], body),
+            "Phone and wearable counts differ, so expect a jump where the source changes.",
+        )),
+        fast(metric(
+            "heart_rate",
+            "Heart rate",
+            "bpm",
+            "body",
+            &["mean", "min", "p10", "p20", "p50", "p80", "p90", "max"],
+            body,
+        )),
+        about(metric("hrv", "Heart rate variability", "ms", "body", &["mean"], body), "RMSSD during sleep."),
+        about(
+            night(spans(
+                metric("time_in_bed", "Time in bed", "h", "sleep", &["hours", "start", "end"], body),
+                "sleep",
+                "main",
+            )),
+            "The longest sleep ending that day. start and end are hours from that day's midnight, so 11:30 PM is -0.5.",
+        ),
+        night(spans(metric("nap", "Naps", "h", "sleep", &["hours", "count"], body), "sleep", "nap")),
+        metric("sleep", "Time asleep", "h", "sleep", &["hours"], body),
+        fast(metric("indoor_temperature", "Indoor temperature", "°F", "climate", &["mean", "min", "max"], home)),
+        fast(metric("indoor_humidity", "Indoor humidity", "%", "climate", &["mean", "min", "max"], home)),
+        fast(metric("outdoor_temperature", "Outdoor temperature", "°F", "climate", &["mean", "min", "max"], home)),
+        fast(metric("outdoor_humidity", "Outdoor humidity", "%", "climate", &["mean", "min", "max"], home)),
+        fast(spans(metric("phone_time", "Phone in use", "h", "devices", &["hours"], home), "screen", "phone")),
+        fast(metric("desktop_time", "Desktop in use", "h", "devices", &["hours"], home)),
+        fast(metric("tv_time", "TV on", "h", "devices", &["hours"], home)),
+    ];
+    for (key, name, label) in [
+        ("sleep_deep", "Deep sleep", "deep"),
+        ("sleep_light", "Light sleep", "light"),
+        ("sleep_rem", "REM sleep", "rem"),
+        ("sleep_awake", "Awake in bed", "awake"),
+    ] {
+        all.push(night(spans(metric(key, name, "h", "sleep", &["hours"], body), "sleep_stage", label)));
+    }
+    for (key, name, label) in [("time_home", "Time at home", "Home"), ("time_work", "Time at work", "Work")] {
+        all.push(spans(metric(key, name, "h", "places", &["hours"], home), "place", label));
+    }
+    for (key, name, label) in [
+        ("activity_still", "Still", "still"),
+        ("activity_walking", "Walking", "walking"),
+        ("activity_running", "Running", "running"),
+        ("activity_vehicle", "In a vehicle", "vehicle"),
+    ] {
+        all.push(spans(metric(key, name, "h", "activity", &["hours"], home), "activity", label));
+    }
+    all
+}
+
+/// Insert or update the catalog. Metrics no longer listed keep their data and definition.
+pub async fn sync(pool: &PgPool, extra: &[MetricDef]) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    for (key, name) in SOURCES {
+        sqlx::query(
+            "INSERT INTO source (key, name) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET name = excluded.name",
+        )
+        .bind(key)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let source_ids: HashMap<String, i16> =
+        sqlx::query_as("SELECT key, id FROM source").fetch_all(&mut *tx).await?.into_iter().collect();
+    for m in builtin().iter().chain(extra) {
+        for stat in &m.stats {
+            ensure!(known_stat(stat), "metric {}: unknown statistic {stat:?}", m.key);
+        }
+        let rule = if m.whole_night { "end" } else { "split" };
+        let id: i32 = sqlx::query_scalar(
+            "INSERT INTO metric (key, name, unit, category, daily_stats, span_kind, span_label, day_rule, intraday, description)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (key) DO UPDATE SET name = excluded.name, unit = excluded.unit, category = excluded.category,
+                 daily_stats = excluded.daily_stats, span_kind = excluded.span_kind, span_label = excluded.span_label,
+                 day_rule = excluded.day_rule, intraday = excluded.intraday, description = excluded.description
+             RETURNING id",
+        )
+        .bind(&m.key)
+        .bind(&m.name)
+        .bind(&m.unit)
+        .bind(&m.category)
+        .bind(&m.stats)
+        .bind(&m.span_kind)
+        .bind(&m.span_label)
+        .bind(rule)
+        .bind(m.intraday)
+        .bind(&m.description)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM metric_source WHERE metric_id = $1").bind(id).execute(&mut *tx).await?;
+        for (n, key) in m.sources.iter().enumerate() {
+            let source = source_ids.get(key);
+            ensure!(source.is_some(), "metric {}: unknown source {key:?}", m.key);
+            sqlx::query("INSERT INTO metric_source (metric_id, source_id, priority) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(source)
+                .bind(n as i16 + 1)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
+}

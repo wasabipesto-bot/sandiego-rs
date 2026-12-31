@@ -1,0 +1,174 @@
+CREATE TABLE source (
+    id    smallint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    key   text NOT NULL UNIQUE,
+    name  text NOT NULL
+);
+
+-- Original documents, latest version of each.
+CREATE TABLE raw_event (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_id    smallint NOT NULL REFERENCES source,
+    kind         text NOT NULL,
+    external_id  text NOT NULL,
+    payload      jsonb NOT NULL,
+    fetched_at   timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (source_id, kind, external_id)
+);
+
+-- The catalog. A new metric is a new row.
+CREATE TABLE metric (
+    id           integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    key          text NOT NULL UNIQUE CHECK (key ~ '^[a-z][a-z0-9_]*$'),
+    name         text NOT NULL,
+    unit         text NOT NULL,
+    category     text NOT NULL,
+    daily_stats  text[] NOT NULL CHECK (cardinality(daily_stats) > 0),
+    span_kind    text,
+    span_label   text,
+    day_rule     text NOT NULL DEFAULT 'split' CHECK (day_rule IN ('split', 'end')),
+    intraday     boolean NOT NULL DEFAULT false,
+    description  text NOT NULL DEFAULT ''
+);
+
+-- Which source wins when several cover the same day (1 is best).
+CREATE TABLE metric_source (
+    metric_id  integer  NOT NULL REFERENCES metric,
+    source_id  smallint NOT NULL REFERENCES source,
+    priority   smallint NOT NULL,
+    PRIMARY KEY (metric_id, source_id),
+    UNIQUE (metric_id, priority)
+);
+
+-- A number at a time. width_s: NULL = a moment, 86400 = a whole-day value, otherwise the interval it covers.
+CREATE TABLE sample (
+    metric_id  integer  NOT NULL REFERENCES metric,
+    source_id  smallint NOT NULL REFERENCES source,
+    ts         timestamptz NOT NULL,
+    width_s    integer CHECK (width_s > 0 AND width_s <= 86400),
+    value      double precision NOT NULL,
+    note       text,
+    PRIMARY KEY (metric_id, source_id, ts)
+);
+CREATE INDEX sample_ts ON sample (ts);
+
+-- Something with a start and an end.
+CREATE TABLE span (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    source_id    smallint NOT NULL REFERENCES source,
+    kind         text NOT NULL,
+    label        text NOT NULL,
+    start_ts     timestamptz NOT NULL,
+    end_ts       timestamptz NOT NULL CHECK (end_ts >= start_ts),
+    external_id  text NOT NULL,
+    attrs        jsonb NOT NULL DEFAULT '{}',
+    UNIQUE (source_id, kind, external_id)
+);
+CREATE INDEX span_kind_start ON span (kind, start_ts);
+CREATE INDEX span_kind_end ON span (kind, end_ts);
+
+-- Groups for labels: app to category, artist to genre, place to type.
+CREATE TABLE label_group (
+    kind        text NOT NULL,
+    label       text NOT NULL,
+    group_name  text NOT NULL,
+    weight      real NOT NULL DEFAULT 1,
+    PRIMARY KEY (kind, label, group_name)
+);
+
+-- One value per day, metric and statistic. Always rebuildable.
+CREATE TABLE daily (
+    day            date NOT NULL,
+    metric_id      integer NOT NULL REFERENCES metric,
+    stat           text NOT NULL,
+    value          double precision NOT NULL,
+    source_id      smallint REFERENCES source,
+    hours_covered  smallint,
+    PRIMARY KEY (metric_id, stat, day)
+);
+CREATE INDEX daily_day ON daily (day);
+
+-- Hand corrections. They always win and survive a rebuild. A NULL value blanks the day.
+CREATE TABLE daily_override (
+    day        date NOT NULL,
+    metric_id  integer NOT NULL REFERENCES metric,
+    stat       text NOT NULL,
+    value      double precision,
+    reason     text NOT NULL,
+    PRIMARY KEY (metric_id, stat, day)
+);
+
+-- Five-minute values for charts. Rebuilt together with daily.
+CREATE TABLE intraday_5m (
+    metric_id  integer NOT NULL REFERENCES metric,
+    ts         timestamptz NOT NULL,
+    value      double precision NOT NULL,
+    source_id  smallint NOT NULL REFERENCES source,
+    PRIMARY KEY (metric_id, ts)
+);
+CREATE INDEX intraday_5m_ts ON intraday_5m (ts);
+
+CREATE TABLE dirty_day (day date PRIMARY KEY);
+
+CREATE TABLE connector_state (
+    connector     text PRIMARY KEY,
+    cursor        jsonb NOT NULL DEFAULT '{}',
+    last_attempt  timestamptz,
+    last_success  timestamptz,
+    last_data     timestamptz,
+    last_error    text
+);
+
+-- OAuth tokens that rotate. Left out of backups.
+CREATE TABLE connector_secret (
+    connector    text PRIMARY KEY,
+    credentials  jsonb NOT NULL
+);
+
+CREATE TABLE import_run (
+    id           integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    importer     text NOT NULL,
+    file_sha256  text NOT NULL,
+    summary      jsonb NOT NULL,
+    finished_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE api_token (
+    name        text PRIMARY KEY,
+    token_hash  text NOT NULL UNIQUE,
+    scope       text NOT NULL CHECK (scope IN ('read', 'ingest')),
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    last_used   timestamptz
+);
+
+-- What Grafana and API consumers may read. Notes, coordinates (span.attrs), raw documents and credentials are
+-- deliberately absent. The wide views are generated by the app because their columns follow the catalog.
+CREATE SCHEMA api;
+
+CREATE VIEW api.metrics AS
+SELECT m.key, m.name, m.unit, m.category, m.daily_stats AS stats, m.daily_stats[1] AS default_stat, m.intraday,
+       m.description, d.first_day, d.last_day
+FROM metric m
+LEFT JOIN LATERAL (
+    SELECT min(day) AS first_day, max(day) AS last_day FROM daily
+    WHERE metric_id = m.id AND stat = m.daily_stats[1]
+) d ON true;
+
+CREATE VIEW api.daily AS
+SELECT d.day, m.key AS metric, d.stat, d.value, m.unit, s.key AS source, d.hours_covered
+FROM daily d JOIN metric m ON m.id = d.metric_id LEFT JOIN source s ON s.id = d.source_id;
+
+CREATE VIEW api.samples AS
+SELECT x.ts, m.key AS metric, x.value, x.width_s, m.unit, s.key AS source
+FROM sample x JOIN metric m ON m.id = x.metric_id JOIN source s ON s.id = x.source_id;
+
+CREATE VIEW api.five_minutes AS
+SELECT x.ts, m.key AS metric, x.value, m.unit, s.key AS source
+FROM intraday_5m x JOIN metric m ON m.id = x.metric_id JOIN source s ON s.id = x.source_id;
+
+CREATE VIEW api.spans AS
+SELECT x.start_ts, x.end_ts, x.kind, x.label, s.key AS source
+FROM span x JOIN source s ON s.id = x.source_id;
+
+CREATE VIEW api.label_groups AS SELECT kind, label, group_name, weight FROM label_group;
+
+CREATE VIEW api.connectors AS SELECT connector, last_success, last_data FROM connector_state;

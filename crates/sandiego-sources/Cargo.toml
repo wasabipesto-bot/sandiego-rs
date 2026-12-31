@@ -1,0 +1,20 @@
+[package]
+name = "sandiego-sources"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sandiego-core.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
