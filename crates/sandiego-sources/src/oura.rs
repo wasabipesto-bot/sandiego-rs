@@ -338,7 +338,7 @@ fn day(v: &Value) -> Option<NaiveDate> {
 
 /// One reading per minute, each holding until the next but at most five minutes, the ring's resting pace.
 /// During workouts it reports every few seconds, which would otherwise outweigh the rest of the day.
-fn thin(list: &[(DateTime<Utc>, f64)]) -> Vec<Sample> {
+pub(crate) fn thin(list: &[(DateTime<Utc>, f64)]) -> Vec<Sample> {
     let mut minutes: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
     for (t, v) in list {
         let m = minutes.entry(t.timestamp().div_euclid(60)).or_default();

@@ -84,3 +84,20 @@ query = 'hassio_sensor_temperature_celsius{entity="sensor.bedroom_temperature"}'
 unit = "°C"
 mode = "reading"
 metric = "room_temperature_bedroom"
+
+[weather]
+latitude = 40.0 # used when the day's location is unknown
+longitude = -75.0
+since = "2020-01-01"
+
+# Google Timeline does not export the names of places. The import lists the ones worth naming.
+[[place]]
+name = "Library"
+latitude = 40.01
+longitude = -75.02
+radius_m = 100
+
+[[vehicle]]
+key = "car"
+name = "Car"
+current = true

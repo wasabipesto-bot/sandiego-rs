@@ -25,7 +25,7 @@ pub async fn connect(url: &str, connections: u32) -> Result<PgPool> {
 /// Schema, catalog, reader account and views. Safe to run at every start.
 pub async fn migrate(pool: &PgPool, config: &Config, reader_password: Option<&str>) -> Result<()> {
     MIGRATOR.run(pool).await.context("applying migrations")?;
-    crate::catalog::sync(pool, &config.metrics).await?;
+    crate::catalog::sync(pool, config).await?;
     ensure_reader(pool, reader_password).await?;
     refresh_views(pool, config.timezone).await
 }

@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, HashMap};
 const BUCKET_SECONDS: i64 = 300;
 /// Priority of a source the catalog does not rank for a metric: used, but last.
 const UNRANKED: i16 = i16::MAX;
+/// Priority that rules a source out for a metric.
+const NEVER: i16 = 0;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Metric {
@@ -123,7 +125,8 @@ impl Rebuilder {
         let mut out: Vec<(i32, String, f64, Option<i16>, Option<i16>)> = Vec::new();
         let mut fast: Vec<(i32, DateTime<Utc>, f64, i16)> = Vec::new();
         for m in &self.metrics {
-            let sources = found.remove(&m.id).unwrap_or_default();
+            let mut sources = found.remove(&m.id).unwrap_or_default();
+            sources.retain(|s, _| self.rank(m.id, *s) != NEVER);
             if let Some(c) = self.compute(m, &sources, &day) {
                 out.extend(c.stats.into_iter().map(|(stat, v)| (m.id, stat, v, Some(c.source), c.hours)));
             }

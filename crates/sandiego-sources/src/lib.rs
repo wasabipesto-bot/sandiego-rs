@@ -1,8 +1,12 @@
 //! Connectors: each one polls its source on its own schedule and cannot stop the others.
+pub mod google_fit;
 pub mod homeassistant;
+pub mod mileage;
 pub mod oura;
 pub mod phone;
 pub mod prometheus;
+pub mod timeline;
+pub mod weather;
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -96,4 +100,33 @@ async fn record(pool: &PgPool, name: &str, result: &Result<Polled>) -> Result<()
         .await?;
     }
     Ok(())
+}
+
+/// Note a finished file import, or undo everything when it was only a dry run.
+async fn finish(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    importer: &str,
+    sha256: &str,
+    report: &mut String,
+    apply: bool,
+) -> Result<()> {
+    if apply {
+        sqlx::query("INSERT INTO import_run (importer, file_sha256, summary) VALUES ($1, $2, $3)")
+            .bind(importer)
+            .bind(sha256)
+            .bind(serde_json::json!({ "report": *report }))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        report.push_str("Saved. The affected days are being rebuilt.\n");
+    } else {
+        tx.rollback().await?;
+        report.push_str("Dry run: nothing was saved. Add --apply to keep it.\n");
+    }
+    Ok(())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }

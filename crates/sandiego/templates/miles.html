@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Miles{% endblock %}
+{% block main %}
+<h1>Miles</h1>
+{% if !current.is_empty() %}
+<form method="post" action="/miles" class="entry">
+{% if current.len() == 1 %}<input type="hidden" name="vehicle" value="{{ current[0].0 }}">{% else %}
+<label>Vehicle <select name="vehicle">{% for v in current %}<option value="{{ v.0 }}">{{ v.1 }}</option>{% endfor %}</select></label>{% endif %}
+<label>{{ current[0].1 }} odometer <input name="miles" inputmode="numeric" required autocomplete="off"></label>
+<label>Date <input name="date" type="date" value="{{ today }}" max="{{ today }}"></label>
+<button>Save reading</button>
+</form>
+{% endif %}
+{% for v in vehicles %}
+<h2>{{ v.name }}</h2>
+<div class="scroll"><table>
+<thead><tr><th>Latest readings</th><th class="n">Odometer</th></tr></thead>
+<tbody>{% for r in v.readings %}<tr><td>{{ r.0 }}</td><td class="n">{{ r.1 }}</td></tr>{% endfor %}</tbody></table>
+<table>
+<thead><tr><th>Year</th><th class="n">Miles</th></tr></thead>
+<tbody>{% for y in v.years %}<tr><td>{{ y.0 }}</td><td class="n">{{ y.1 }}</td></tr>{% endfor %}</tbody></table></div>
+{% endfor %}
+{% endblock %}

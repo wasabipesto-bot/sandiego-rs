@@ -6,9 +6,10 @@ Your personal data in one place you control: sleep, steps, heart rate, climate, 
 
 One program, `sandiego`, does everything:
 
-- **Connectors** poll Home Assistant and Oura, each on its own schedule, and catch up after an outage.
+- **Connectors** poll Home Assistant, Oura and Open-Meteo, each on its own schedule, and catch up after an outage.
 - **A daily rebuild** turns readings into one value per day and one per five minutes, always from the original data. When several sources cover a day, the best-ranked one with reasonable coverage wins.
-- **A small web app** logs mood and water in one tap, and shows recent days and the state of each source.
+- **Importers** bring in Google Timeline, Google Fit, odometer spreadsheets and old values from Prometheus.
+- **A small web app** logs mood, water and odometer readings, shows any day hour by hour, and shows the state of each source.
 - **Phone notifications** ask for a mood, and tell you once when a source has gone quiet.
 - **A read-only API** serves other programs, including plain SQL.
 
@@ -64,7 +65,27 @@ actions:
 
 Sandiego reads the helper's history, so taps survive if it was down. No prompt is sent until the helper exists.
 
+## Places and miles
+
+Google keeps Timeline on your phone, and Takeout no longer includes it. On Android, open **Settings → Location → Location services → Timeline → Export Timeline data**, then:
+
+```
+cp Timeline.json imports/
+just run import google-timeline /imports/Timeline.json            # shows what it would do
+just run import google-timeline /imports/Timeline.json --apply
+```
+
+Repeat whenever you like: a newer export replaces the period it covers. Timeline does not name places, so the import lists the ones worth adding to `config.toml` as `[[place]]`; import again after adding some. Coordinates are kept in the database but never shown by the API.
+
+Each `[[vehicle]]` gets an odometer. `import odometer FILE.csv --vehicle KEY` reads a spreadsheet with a date and a reading per line, and the Miles page takes new ones. The miles between two readings are shared among the days in proportion to driving seen by Timeline or the phone, and always add up exactly to the odometer. Miles in a vehicle that was read daily are not counted towards the others.
+
+## Weather
+
+With a `[weather]` section, each day gets the weather and air quality of the area where you spent most of it. The location is rounded to about 7 miles before it is sent to Open-Meteo.
+
 ## Filling old gaps
+
+The `Takeout/Fit/All Data` folder of a Google Takeout holds steps, heart rate, weight and activity: `import google-fit FOLDER --until DATE`.
 
 If Prometheus scrapes Home Assistant, `sandiego import prometheus --from 2026-01-01 --to 2026-02-01` shows what it could fill in, and `--apply` keeps it. The `[prometheus]` section of the config says which series feed which metrics. Live Home Assistant data wins where both exist.
 

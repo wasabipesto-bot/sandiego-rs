@@ -1,0 +1,307 @@
+//! Google Timeline's phone export (`Timeline.json`). Each file replaces what earlier files said about its period, so
+//! overlapping exports are fine.
+use crate::{finish, sha256};
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Duration, Utc};
+use chrono_tz::Tz;
+use sandiego_core::{
+    config::Place,
+    rollup::Sample,
+    write::{self, NewSpan},
+};
+use serde::Deserialize;
+use sqlx::PgPool;
+use std::{collections::HashMap, fmt::Write, path::Path};
+
+const SOURCE: &str = "google_timeline";
+const METERS_PER_MILE: f64 = 1609.344;
+/// The label of visits with no name yet.
+const UNNAMED: &str = "Elsewhere";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Export {
+    semantic_segments: Vec<Segment>,
+}
+
+/// A visit, a journey, or raw points and memories, which are skipped.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Segment {
+    start_time: DateTime<Utc>,
+    end_time: DateTime<Utc>,
+    visit: Option<Visit>,
+    activity: Option<Journey>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Visit {
+    /// 0 is the place itself; higher levels are places within it, such as a shop in a mall.
+    #[serde(default)]
+    hierarchy_level: i32,
+    top_candidate: VisitCandidate,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VisitCandidate {
+    place_id: Option<String>,
+    semantic_type: Option<String>,
+    place_location: Option<Point>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Point {
+    lat_lng: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Journey {
+    distance_meters: Option<f64>,
+    top_candidate: Option<JourneyCandidate>,
+}
+
+#[derive(Deserialize)]
+struct JourneyCandidate {
+    r#type: String,
+}
+
+/// `50.0506312°, 14.3439906°`, or `geo:50.05,14.34` in some versions.
+fn coordinates(p: &Point) -> Option<(f64, f64)> {
+    let text = p.lat_lng.trim_start_matches("geo:").replace('°', "");
+    let (lat, lon) = text.split_once(',')?;
+    Some((lat.trim().parse().ok()?, lon.trim().parse().ok()?))
+}
+
+fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (p1, p2) = (a.0.to_radians(), b.0.to_radians());
+    let (dp, dl) = (p2 - p1, (b.1 - a.1).to_radians());
+    let h = (dp / 2.0).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.0).sin().powi(2);
+    2.0 * 6_371_000.0 * h.sqrt().asin()
+}
+
+/// Your own names win, the smallest matching place first; then Google's guess at home and work.
+fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> String {
+    let near = at.and_then(|at| {
+        places
+            .iter()
+            .filter(|p| meters(at, (p.latitude, p.longitude)) <= p.radius_m)
+            .min_by(|a, b| a.radius_m.total_cmp(&b.radius_m))
+    });
+    if let Some(p) = near {
+        return p.name.clone();
+    }
+    match semantic.unwrap_or_default().to_uppercase().as_str() {
+        "HOME" | "INFERRED_HOME" => "Home",
+        "WORK" | "INFERRED_WORK" => "Work",
+        _ => UNNAMED,
+    }
+    .into()
+}
+
+fn mode(kind: &str) -> &'static str {
+    match kind {
+        "IN_PASSENGER_VEHICLE" | "IN_VEHICLE" | "IN_ROAD_VEHICLE" | "IN_TAXI" | "MOTORCYCLING" => "vehicle",
+        "WALKING" | "ON_FOOT" | "HIKING" => "walking",
+        "RUNNING" => "running",
+        "CYCLING" | "ON_BICYCLE" => "cycling",
+        "IN_BUS" => "bus",
+        "FLYING" => "flight",
+        "IN_TRAIN" | "IN_SUBWAY" | "IN_TRAM" | "IN_RAIL_VEHICLE" => "train",
+        "IN_FERRY" | "BOATING" | "SAILING" => "boat",
+        _ => "other",
+    }
+}
+
+struct Located {
+    external_id: String,
+    at: (f64, f64),
+    place_id: Option<String>,
+}
+
+#[derive(Default)]
+struct Parsed {
+    places: Vec<NewSpan>,
+    journeys: Vec<NewSpan>,
+    located: Vec<Located>,
+    drive: Vec<Sample>,
+    walk: Vec<Sample>,
+}
+
+fn parse(segments: &[Segment], places: &[Place]) -> Parsed {
+    let mut out = Parsed::default();
+    for s in segments.iter().filter(|s| s.end_time > s.start_time) {
+        let id = s.start_time.timestamp_millis().to_string();
+        let span = |kind: &str, label: &str| NewSpan {
+            kind: kind.into(),
+            label: label.into(),
+            start: s.start_time,
+            end: s.end_time,
+            external_id: id.clone(),
+        };
+        // Time spent in one place is known not to be driving or walking: a real zero, not missing data.
+        let mut miles = (0.0, 0.0);
+        if let Some(v) = &s.visit {
+            if v.hierarchy_level != 0 {
+                continue;
+            }
+            let at = v.top_candidate.place_location.as_ref().and_then(coordinates);
+            out.places.push(span("place", &name(at, v.top_candidate.semantic_type.as_deref(), places)));
+            out.journeys.push(span("activity", "still"));
+            out.located.extend(at.map(|at| Located {
+                external_id: id.clone(),
+                at,
+                place_id: v.top_candidate.place_id.clone(),
+            }));
+        } else if let Some(j) = &s.activity {
+            let label = mode(j.top_candidate.as_ref().map_or("", |c| &c.r#type));
+            out.journeys.push(span("activity", label));
+            let distance = j.distance_meters.unwrap_or(0.0) / METERS_PER_MILE;
+            match label {
+                "vehicle" => miles.0 = distance,
+                "walking" | "running" => miles.1 = distance,
+                _ => {}
+            }
+        } else {
+            continue;
+        }
+        out.drive.extend(pieces(s.start_time, s.end_time, miles.0));
+        out.walk.extend(pieces(s.start_time, s.end_time, miles.1));
+    }
+    out
+}
+
+/// A total over a stretch, cut so that no sample is as long as a day.
+fn pieces(start: DateTime<Utc>, end: DateTime<Utc>, total: f64) -> Vec<Sample> {
+    let all = (end - start).num_seconds().max(1);
+    let mut out = Vec::new();
+    let mut done = 0;
+    while done < all {
+        let width = (all - done).min(43_200);
+        out.push(Sample {
+            ts: start + Duration::seconds(done),
+            width_s: Some(width as i32),
+            value: total * width as f64 / all as f64,
+        });
+        done += width;
+    }
+    out
+}
+
+pub async fn import(pool: &PgPool, file: &Path, places: &[Place], tz: Tz, apply: bool) -> Result<String> {
+    let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let export: Export = serde_json::from_slice(&bytes)
+        .context("this does not look like a Timeline export from an Android phone (no semanticSegments)")?;
+    let parsed = parse(&export.semantic_segments, places);
+    let first = parsed.journeys.iter().map(|s| s.start).min();
+    let last = parsed.journeys.iter().map(|s| s.start).max();
+    let (Some(first), Some(last)) = (first, last) else { anyhow::bail!("the export holds no visits or journeys") };
+    let range = (first, last + Duration::milliseconds(1));
+    ensure!(!parsed.places.is_empty(), "the export holds no visits");
+
+    let source = write::source_id(pool, SOURCE).await?;
+    let mut report = String::new();
+    let day = |t: DateTime<Utc>| t.with_timezone(&tz).date_naive();
+    writeln!(report, "{} to {}", day(first), day(last))?;
+    let mut tx = pool.begin().await?;
+    for (kind, spans) in [("place", &parsed.places), ("activity", &parsed.journeys)] {
+        let changed = write::replace_spans_between(&mut tx, tz, source, kind, range, spans).await?;
+        writeln!(report, "{kind}: {} stretches, {changed} new, changed or removed", spans.len())?;
+    }
+    for (key, rows) in [("drive_distance", &parsed.drive), ("walk_distance", &parsed.walk)] {
+        let (metric, _) = write::metric(pool, key).await?;
+        // The last stretch may be cut into pieces that start after it did.
+        let until = rows.iter().map(|r| r.ts).max().map_or(range.1, |t| t + Duration::milliseconds(1));
+        write::replace_samples_between(&mut tx, tz, metric, source, (range.0, until), rows).await?;
+        writeln!(report, "{key}: {:.0} miles", rows.iter().map(|r| r.value).sum::<f64>())?;
+    }
+    // Coordinates stay in the private part of the span; no view or API shows them.
+    sqlx::query(
+        "UPDATE span SET attrs = jsonb_strip_nulls(jsonb_build_object('lat', lat, 'lon', lon, 'place_id', place))
+         FROM unnest($2::text[], $3::float8[], $4::float8[], $5::text[]) AS x(id, lat, lon, place)
+         WHERE source_id = $1 AND kind = 'place' AND external_id = x.id",
+    )
+    .bind(source)
+    .bind(parsed.located.iter().map(|l| l.external_id.clone()).collect::<Vec<_>>())
+    .bind(parsed.located.iter().map(|l| l.at.0).collect::<Vec<_>>())
+    .bind(parsed.located.iter().map(|l| l.at.1).collect::<Vec<_>>())
+    .bind(parsed.located.iter().map(|l| l.place_id.clone()).collect::<Vec<_>>())
+    .execute(&mut *tx)
+    .await?;
+    unnamed(&parsed, &mut report)?;
+    finish(tx, "google-timeline", &sha256(&bytes), &mut report, apply).await?;
+    Ok(report)
+}
+
+/// The unnamed places with the most hours, ready to paste into the config.
+fn unnamed(parsed: &Parsed, report: &mut String) -> Result<()> {
+    let at: HashMap<&str, &Located> = parsed.located.iter().map(|l| (l.external_id.as_str(), l)).collect();
+    let mut totals: HashMap<String, (f64, usize, (f64, f64))> = HashMap::new();
+    for s in parsed.places.iter().filter(|s| s.label == UNNAMED) {
+        if let Some(l) = at.get(s.external_id.as_str()) {
+            let key = l.place_id.clone().unwrap_or_else(|| format!("{:.3},{:.3}", l.at.0, l.at.1));
+            let t = totals.entry(key).or_insert((0.0, 0, l.at));
+            t.0 += (s.end - s.start).as_seconds_f64() / 3600.0;
+            t.1 += 1;
+        }
+    }
+    let mut list: Vec<_> = totals.into_values().collect();
+    list.sort_by(|a, b| b.0.total_cmp(&a.0));
+    if !list.is_empty() {
+        writeln!(report, "\nPlaces without a name, most time first. Add a [[place]] to the config and import again:")?;
+    }
+    for (hours, visits, (lat, lon)) in list.iter().take(15) {
+        writeln!(report, "  {hours:7.0} h in {visits:4} visits  latitude = {lat:.5}, longitude = {lon:.5}")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXPORT: &str = r#"{"semanticSegments": [
+        {"startTime": "2026-06-01T00:00:00.000-04:00", "endTime": "2026-06-01T08:00:00.000-04:00",
+         "startTimeTimezoneUtcOffsetMinutes": -240,
+         "visit": {"hierarchyLevel": 0, "probability": 0.9, "topCandidate": {"placeId": "a", "semanticType": "INFERRED_HOME",
+             "probability": 0.8, "placeLocation": {"latLng": "40.0000000°, -75.0000000°"}}}},
+        {"startTime": "2026-06-01T08:00:00.000-04:00", "endTime": "2026-06-01T08:30:00.000-04:00",
+         "activity": {"start": {"latLng": "40.0°, -75.0°"}, "end": {"latLng": "40.1°, -75.0°"}, "distanceMeters": 16093.44,
+             "topCandidate": {"type": "IN_PASSENGER_VEHICLE", "probability": 0.7}}},
+        {"startTime": "2026-06-01T08:30:00.000-04:00", "endTime": "2026-06-01T09:00:00.000-04:00",
+         "visit": {"hierarchyLevel": 0, "topCandidate": {"placeId": "b", "semanticType": "UNKNOWN",
+             "placeLocation": {"latLng": "40.1000100°, -75.0000000°"}}}},
+        {"startTime": "2026-06-01T08:35:00.000-04:00", "endTime": "2026-06-01T08:50:00.000-04:00",
+         "visit": {"hierarchyLevel": 1, "topCandidate": {"placeId": "c"}}},
+        {"startTime": "2026-06-01T08:00:00.000-04:00", "endTime": "2026-06-01T10:00:00.000-04:00",
+         "timelinePath": [{"point": "40.0°, -75.0°", "time": "2026-06-01T08:05:00.000-04:00"}]}],
+        "rawSignals": [], "userLocationProfile": {}}"#;
+
+    #[test]
+    fn visits_and_journeys() {
+        let export: Export = serde_json::from_str(EXPORT).unwrap();
+        let cafe = Place { name: "Café".into(), latitude: 40.1, longitude: -75.0, radius_m: 100.0 };
+        let out = parse(&export.semantic_segments, &[cafe]);
+        assert_eq!(out.places.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["Home", "Café"]);
+        assert_eq!(out.journeys.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["still", "vehicle", "still"]);
+        assert_eq!(out.drive.iter().map(|s| s.value).sum::<f64>(), 10.0);
+        assert!(out.walk.iter().all(|s| s.value == 0.0));
+        assert_eq!(parse(&export.semantic_segments, &[]).places[1].label, UNNAMED);
+    }
+
+    #[test]
+    fn distance_between_points() {
+        assert!((meters((40.0, -75.0), (41.0, -75.0)) - 111_195.0).abs() < 100.0);
+    }
+
+    #[test]
+    fn long_stretches_are_cut_without_losing_miles() {
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let out = pieces(start, start + Duration::hours(60), 100.0);
+        assert_eq!(out.len(), 5);
+        assert!((out.iter().map(|s| s.value).sum::<f64>() - 100.0).abs() < 1e-9);
+    }
+}

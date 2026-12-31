@@ -3,5 +3,6 @@
 config.toml
 /data
 /backups
+/imports
 /ops/ssh
 *.sql.gz

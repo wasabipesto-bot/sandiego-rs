@@ -1,7 +1,9 @@
 //! Pages (behind Cloudflare Access), the read-only API (bearer tokens), and health and metrics (open, no personal data).
 mod api;
 mod auth;
+mod day;
 mod log;
+mod miles;
 mod pages;
 
 use anyhow::Result;
@@ -12,7 +14,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use sandiego_core::{config::Config, db::READER};
+use sandiego_core::{
+    config::{Config, Vehicle},
+    db::READER,
+};
 use sandiego_sources::oura::OuraApp;
 use sqlx::{
     PgPool,
@@ -31,6 +36,7 @@ pub struct App {
     pub tz: chrono_tz::Tz,
     pub public_url: Option<Arc<str>>,
     pub glass: f64,
+    pub vehicles: Arc<[Vehicle]>,
 }
 
 /// Signing in to Oura, and waking its connector afterwards.
@@ -95,12 +101,16 @@ pub async fn router(
         tz: config.timezone,
         public_url: config.public_url.map(|u| u.trim_end_matches('/').into()),
         glass: config.water_glass_oz,
+        vehicles: config.vehicles.into(),
     };
 
     let pages = Router::new()
         .route("/", get(log::today))
         .route("/log", post(log::add))
         .route("/log/undo", post(log::undo))
+        .route("/day", get(day::latest))
+        .route("/day/{date}", get(day::show))
+        .route("/miles", get(miles::show).post(miles::add))
         .route("/status", get(pages::status))
         .route("/connect/oura", get(pages::connect_oura))
         .route("/connect/oura/callback", get(pages::connected_oura))

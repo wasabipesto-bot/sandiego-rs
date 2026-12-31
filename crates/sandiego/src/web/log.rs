@@ -69,7 +69,7 @@ fn shown(value: Option<f64>, unit: &str) -> String {
     }
 }
 
-fn mood(value: f64) -> &'static str {
+pub fn mood(value: f64) -> &'static str {
     MOODS.iter().find(|(n, _)| f64::from(*n) == value).map_or("Mood", |(_, name)| name)
 }
 

@@ -14,6 +14,12 @@ pub struct Config {
     pub oura: Option<Oura>,
     pub phone: Option<Phone>,
     pub prometheus: Option<Prometheus>,
+    pub weather: Option<Weather>,
+    /// Names for places in Google Timeline, which knows them only by an id.
+    #[serde(default, rename = "place")]
+    pub places: Vec<Place>,
+    #[serde(default, rename = "vehicle")]
+    pub vehicles: Vec<Vehicle>,
     /// Where the web pages live, such as `https://sandiego.example.com`. Needed for signing in to Oura and for entry.
     pub public_url: Option<String>,
     #[serde(default = "glass")]
@@ -39,6 +45,36 @@ pub struct Oura {
     pub poll_seconds: u64,
     #[serde(default = "day_and_a_half")]
     pub quiet_hours: f32,
+}
+
+/// Open-Meteo. Coordinates are rounded to 0.1 degrees (about 7 miles) before they are sent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Weather {
+    /// Used for days whose location is unknown.
+    pub latitude: f64,
+    pub longitude: f64,
+    pub since: chrono::NaiveDate,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub radius_m: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Vehicle {
+    /// Used in metric names: `miles_<key>` and `odometer_<key>`.
+    pub key: String,
+    pub name: String,
+    /// The one still in use: offered in the odometer form, and estimated after its latest reading.
+    #[serde(default)]
+    pub current: bool,
 }
 
 /// Notifications through Home Assistant's phone app.
@@ -145,7 +181,7 @@ pub struct MetricDef {
     pub intraday: bool,
     #[serde(default)]
     pub description: String,
-    /// Source keys, best first.
+    /// Source keys, best first. A leading `-` means never use that source for this metric.
     pub sources: Vec<String>,
 }
 
