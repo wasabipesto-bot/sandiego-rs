@@ -18,6 +18,7 @@ services:
       OURA_CLIENT_SECRET: ${OURA_CLIENT_SECRET:-}
     volumes:
       - ./config.toml:/etc/sandiego/config.toml:ro
+      - ./imports:/imports:ro # files for `sandiego import`
     mem_limit: 512m
 
   db:

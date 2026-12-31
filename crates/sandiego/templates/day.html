@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block main %}
+<h1>{{ title }}</h1>
+<div class="pager"><a href="/day/{{ before }}">Day before</a>{% if let Some(a) = after %}<a href="/day/{{ a }}">Day after</a>{% endif %}</div>
+{% if svg.is_empty() %}<p>Nothing was recorded hour by hour on this day.</p>{% else %}<div class="scroll">{{ svg|safe }}</div>{% endif %}
+{% if !notes.is_empty() %}
+<h2>Logged</h2>
+<table class="times"><tbody>{% for n in notes %}<tr><td>{{ n.0 }}</td><td>{{ n.1 }}</td></tr>{% endfor %}</tbody></table>
+{% endif %}
+{% if !places.is_empty() %}
+<h2>Places</h2>
+<table class="times"><thead><tr><th>Place</th><th>From</th><th>To</th></tr></thead><tbody>
+{% for p in places %}<tr><td>{{ p.0 }}</td><td>{{ p.1 }}</td><td>{{ p.2 }}</td></tr>{% endfor %}
+</tbody></table>
+{% endif %}
+{% endblock %}

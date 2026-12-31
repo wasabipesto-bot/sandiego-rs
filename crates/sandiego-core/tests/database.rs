@@ -80,6 +80,22 @@ async fn storage_rebuild_and_permissions() {
     rebuilder.run_dirty(&pool, 100).await.unwrap();
     assert_eq!(daily(&pool, "2026-06-01", "steps", "sum").await.unwrap().0, 720.0);
 
+    // A source ruled out for a metric is ignored even when it is the only one.
+    let takeout = write::source_id(&pool, "google_takeout").await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let walk = write::NewSpan {
+        kind: "activity".into(),
+        label: "walking".into(),
+        start: t("2026-06-10T10:00:00-04:00"),
+        end: t("2026-06-10T11:00:00-04:00"),
+        external_id: "walk".into(),
+    };
+    write::upsert_spans(&mut tx, New_York, takeout, &[walk]).await.unwrap();
+    tx.commit().await.unwrap();
+    rebuilder.run_dirty(&pool, 100).await.unwrap();
+    assert_eq!(daily(&pool, "2026-06-10", "activity_walking", "hours").await.unwrap().0, 1.0);
+    assert_eq!(daily(&pool, "2026-06-10", "activity_still", "hours").await, None);
+
     // A hand correction wins, and blanking works.
     for (value, expected) in [(Some(5.0), Some((5.0, None))), (None, None)] {
         sqlx::query(

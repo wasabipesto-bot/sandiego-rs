@@ -76,13 +76,27 @@ pub async fn replace_samples(
     from: DateTime<Utc>,
     rows: &[Sample],
 ) -> Result<usize> {
+    replace_samples_between(tx, tz, metric, source, (from, DateTime::<Utc>::MAX_UTC), rows).await
+}
+
+/// The same for samples that start within a range, such as the period one export file covers.
+pub async fn replace_samples_between(
+    tx: &mut PgConnection,
+    tz: Tz,
+    metric: i32,
+    source: i16,
+    (from, until): (DateTime<Utc>, DateTime<Utc>),
+    rows: &[Sample],
+) -> Result<usize> {
+    let until = until.min(far_future());
     let gone: Vec<(DateTime<Utc>, Option<i32>)> = sqlx::query_as(
-        "DELETE FROM sample WHERE metric_id = $1 AND source_id = $2 AND ts >= $3 AND ts <> ALL($4) RETURNING ts, width_s",
+        "DELETE FROM sample WHERE metric_id = $1 AND source_id = $2 AND ts >= $3 AND ts < $5 AND ts <> ALL($4) RETURNING ts, width_s",
     )
     .bind(metric)
     .bind(source)
     .bind(from)
     .bind(rows.iter().map(|r| r.ts).collect::<Vec<_>>())
+    .bind(until)
     .fetch_all(&mut *tx)
     .await?;
     mark_dirty(tx, &gone.iter().flat_map(|(ts, w)| sample_days(tz, *ts, *w)).collect()).await?;
@@ -129,6 +143,11 @@ pub async fn upsert_spans(tx: &mut PgConnection, tz: Tz, source: i16, rows: &[Ne
     Ok(changed)
 }
 
+/// Postgres cannot store chrono's largest time.
+fn far_future() -> DateTime<Utc> {
+    DateTime::from_timestamp(32_503_680_000, 0).expect("the year 3000 is a valid time")
+}
+
 /// Make the spans of one kind that start at or after `from` exactly `rows`.
 pub async fn replace_spans(
     tx: &mut PgConnection,
@@ -138,14 +157,27 @@ pub async fn replace_spans(
     from: DateTime<Utc>,
     rows: &[NewSpan],
 ) -> Result<usize> {
+    replace_spans_between(tx, tz, source, kind, (from, far_future()), rows).await
+}
+
+/// The same for spans that start within a range.
+pub async fn replace_spans_between(
+    tx: &mut PgConnection,
+    tz: Tz,
+    source: i16,
+    kind: &str,
+    (from, until): (DateTime<Utc>, DateTime<Utc>),
+    rows: &[NewSpan],
+) -> Result<usize> {
     let gone = sqlx::query(
-        "DELETE FROM span WHERE source_id = $1 AND kind = $2 AND start_ts >= $3 AND external_id <> ALL($4)
+        "DELETE FROM span WHERE source_id = $1 AND kind = $2 AND start_ts >= $3 AND start_ts < $5 AND external_id <> ALL($4)
          RETURNING start_ts, end_ts",
     )
     .bind(source)
     .bind(kind)
     .bind(from)
     .bind(rows.iter().map(|r| r.external_id.clone()).collect::<Vec<_>>())
+    .bind(until)
     .fetch_all(&mut *tx)
     .await?;
     let days = gone.iter().flat_map(|r| touched(tz, r.get(0), r.get(1))).collect();

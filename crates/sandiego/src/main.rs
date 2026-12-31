@@ -4,12 +4,15 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use sandiego_core::{
     config::{Config, Mode},
-    db, legacy, rebuild, tokens,
+    days, db, legacy, rebuild, tokens,
 };
 use sandiego_sources::{
+    google_fit,
     homeassistant::{Client, HomeAssistantConnector},
+    mileage,
     oura::{self, OuraApp, OuraConnector},
-    phone, prometheus,
+    phone, prometheus, timeline,
+    weather::WeatherConnector,
 };
 use sqlx::PgPool;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -57,6 +60,30 @@ enum Command {
 
 #[derive(Subcommand)]
 enum ImportCommand {
+    /// A phone's Google Timeline export (Timeline.json).
+    GoogleTimeline {
+        file: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// The folder `Takeout/Fit/All Data` from a Google Takeout.
+    GoogleFit {
+        folder: PathBuf,
+        /// Skip data from this day on, when something better took over.
+        #[arg(long)]
+        until: chrono::NaiveDate,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// A spreadsheet with a date and an odometer reading per line, as CSV.
+    Odometer {
+        file: PathBuf,
+        /// The vehicle's key in the config.
+        #[arg(long)]
+        vehicle: String,
+        #[arg(long)]
+        apply: bool,
+    },
     /// Old Home Assistant values kept in Prometheus, for whole local days.
     Prometheus {
         #[arg(long)]
@@ -127,10 +154,24 @@ async fn main() -> Result<()> {
             db::migrate(&pool, &config, reader.as_deref()).await?;
             println!("{}", legacy::migrate(&pool, config.timezone).await?);
         }
-        Command::Import { command: ImportCommand::Prometheus { from, to, only, apply } } => {
+        Command::Import { command } => {
             db::migrate(&pool, &config, reader.as_deref()).await?;
-            let settings = config.prometheus.as_ref().context("no [prometheus] section in the config")?;
-            let report = prometheus::import(&pool, settings, config.timezone, from, to, &only, apply).await?;
+            let tz = config.timezone;
+            let report = match command {
+                ImportCommand::Prometheus { from, to, only, apply } => {
+                    let settings = config.prometheus.as_ref().context("no [prometheus] section in the config")?;
+                    prometheus::import(&pool, settings, tz, from, to, &only, apply).await?
+                }
+                ImportCommand::GoogleTimeline { file, apply } => {
+                    timeline::import(&pool, &file, &config.places, tz, apply).await?
+                }
+                ImportCommand::GoogleFit { folder, until, apply } => {
+                    google_fit::import(&pool, &folder, tz, days::start_of(tz, until), apply).await?
+                }
+                ImportCommand::Odometer { file, vehicle, apply } => {
+                    mileage::import(&pool, &file, &vehicle, &config.vehicles, tz, apply).await?
+                }
+            };
             print!("{report}");
         }
         Command::Token { command } => match command {
@@ -189,6 +230,13 @@ async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std
             }
             _ => tracing::warn!("{} connector is off: OURA_CLIENT_ID and OURA_CLIENT_SECRET are not set", oura::NAME),
         }
+    }
+    if let Some(settings) = config.weather.clone() {
+        let connector = WeatherConnector::new(settings, tz, pool.clone())?;
+        tasks.spawn(sandiego_sources::run(connector, pool.clone(), Arc::default(), stopped.clone()));
+    }
+    if !config.vehicles.is_empty() {
+        tasks.spawn(mileage::run(pool.clone(), config.vehicles.clone(), tz, stopped.clone()));
     }
     tasks.spawn(rebuild_loop(config.clone(), pool.clone(), stopped.clone()));
 

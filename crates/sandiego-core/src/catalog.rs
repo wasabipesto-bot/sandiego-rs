@@ -1,5 +1,8 @@
 //! The built-in metrics and sources. `config.toml` can add to them.
-use crate::{config::MetricDef, rollup::known_stat};
+use crate::{
+    config::{Config, MetricDef},
+    rollup::known_stat,
+};
 use anyhow::{Result, ensure};
 use sqlx::PgPool;
 use std::collections::HashMap;
@@ -12,6 +15,11 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("ha_history", "Home Assistant, 15-minute history"),
     ("fitbit", "Fitbit"),
     ("google_fit", "Google Fit"),
+    ("google_takeout", "Google Fit, from Takeout"),
+    ("google_timeline", "Google Timeline"),
+    ("openmeteo", "Open-Meteo"),
+    ("odometer", "Between odometer readings"),
+    ("estimated", "Estimated since the last odometer reading"),
 ];
 
 fn metric(key: &str, name: &str, unit: &str, category: &str, stats: &[&str], sources: &[&str]) -> MetricDef {
@@ -53,8 +61,13 @@ fn about(mut m: MetricDef, text: &str) -> MetricDef {
 }
 
 pub fn builtin() -> Vec<MetricDef> {
-    let body = &["manual", "oura", "fitbit", "homeassistant", "prometheus", "ha_history", "google_fit"];
+    let body =
+        &["manual", "oura", "fitbit", "homeassistant", "prometheus", "ha_history", "google_takeout", "google_fit"];
     let home = &["manual", "homeassistant", "prometheus", "ha_history"];
+    let place = &["manual", "google_timeline", "homeassistant", "prometheus", "ha_history"];
+    let moving = &["manual", "homeassistant", "prometheus", "ha_history", "google_timeline", "google_takeout"];
+    let driving = &["manual", "google_timeline", "homeassistant", "prometheus", "ha_history", "google_takeout"];
+    let sky = &["openmeteo"];
     let ring = &["manual", "oura"];
     let hand = &["manual"];
     let mut all = vec![
@@ -118,7 +131,7 @@ pub fn builtin() -> Vec<MetricDef> {
     all.push(metric("water", "Water", "fl oz", "wellbeing", &["sum"], hand));
     all.push(spans(metric("workout_time", "Workouts", "h", "activity", &["hours", "count"], ring), "workout", ""));
     for (key, name, label) in [("time_home", "Time at home", "Home"), ("time_work", "Time at work", "Work")] {
-        all.push(spans(metric(key, name, "h", "places", &["hours"], home), "place", label));
+        all.push(spans(metric(key, name, "h", "places", &["hours"], place), "place", label));
     }
     for (key, name, label) in [
         ("activity_still", "Still", "still"),
@@ -126,13 +139,64 @@ pub fn builtin() -> Vec<MetricDef> {
         ("activity_running", "Running", "running"),
         ("activity_vehicle", "In a vehicle", "vehicle"),
     ] {
-        all.push(spans(metric(key, name, "h", "activity", &["hours"], home), "activity", label));
+        // The phones of 2021 and 2022 rarely noted being still, so counting it would mean "almost never".
+        let mut seldom = moving.to_vec();
+        seldom.pop();
+        seldom.push("-google_takeout");
+        let sources: &[&str] = match label {
+            "vehicle" => driving,
+            "still" => &seldom,
+            _ => moving,
+        };
+        all.push(spans(metric(key, name, "h", "activity", &["hours"], sources), "activity", label));
+    }
+    all.push(metric("weight", "Weight", "lb", "body", &["mean"], body));
+    all.push(metric("drive_distance", "Driving distance", "mi", "travel", &["sum"], &["google_timeline"]));
+    all.push(metric("walk_distance", "Walking distance", "mi", "travel", &["sum"], &["google_timeline"]));
+    for (key, name, unit, stats) in [
+        ("weather_temperature", "Temperature", "°F", &["mean", "min", "max"][..]),
+        ("weather_humidity", "Humidity", "%", &["mean"]),
+        ("weather_pressure", "Barometric pressure", "inHg", &["mean", "min", "max"]),
+        ("weather_rain", "Rain and melted snow", "in", &["sum"]),
+        ("weather_clouds", "Cloud cover", "%", &["mean"]),
+        ("weather_sunshine", "Sunshine", "h", &["sum"]),
+        ("weather_wind", "Wind speed", "mph", &["mean", "max"]),
+        ("weather_uv", "UV index", "index", &["max"]),
+        ("weather_pm25", "Fine particles (PM2.5)", "µg/m³", &["mean", "max"]),
+        ("weather_air_quality", "US air quality index", "AQI", &["mean", "max"]),
+    ] {
+        all.push(about(
+            metric(key, &format!("Weather: {}", name.to_lowercase()), unit, "weather", stats, sky),
+            "Modelled for the area you were in, not measured at your house.",
+        ));
     }
     all
 }
 
+fn vehicle(v: &crate::config::Vehicle) -> [MetricDef; 2] {
+    let miles = format!("{} miles", v.name);
+    [
+        about(
+            metric(
+                &format!("odometer_{}", v.key),
+                &format!("{} odometer", v.name),
+                "mi",
+                "travel",
+                &["last"],
+                &["manual"],
+            ),
+            "Readings only; not every day has one.",
+        ),
+        about(
+            metric(&format!("miles_{}", v.key), &miles, "mi", "travel", &["sum"], &["odometer", "estimated"]),
+            "Odometer readings spread over the days between them, in proportion to driving where that is known.",
+        ),
+    ]
+}
+
 /// Insert or update the catalog. Metrics no longer listed keep their data and definition.
-pub async fn sync(pool: &PgPool, extra: &[MetricDef]) -> Result<()> {
+pub async fn sync(pool: &PgPool, config: &Config) -> Result<()> {
+    let vehicles: Vec<MetricDef> = config.vehicles.iter().flat_map(vehicle).collect();
     let mut tx = pool.begin().await?;
     for (key, name) in SOURCES {
         sqlx::query(
@@ -145,7 +209,7 @@ pub async fn sync(pool: &PgPool, extra: &[MetricDef]) -> Result<()> {
     }
     let source_ids: HashMap<String, i16> =
         sqlx::query_as("SELECT key, id FROM source").fetch_all(&mut *tx).await?.into_iter().collect();
-    for m in builtin().iter().chain(extra) {
+    for m in builtin().iter().chain(&vehicles).chain(&config.metrics) {
         for stat in &m.stats {
             ensure!(known_stat(stat), "metric {}: unknown statistic {stat:?}", m.key);
         }
@@ -172,12 +236,16 @@ pub async fn sync(pool: &PgPool, extra: &[MetricDef]) -> Result<()> {
         .await?;
         sqlx::query("DELETE FROM metric_source WHERE metric_id = $1").bind(id).execute(&mut *tx).await?;
         for (n, key) in m.sources.iter().enumerate() {
+            let (key, priority) = match key.strip_prefix('-') {
+                Some(k) => (k, 0),
+                None => (key.as_str(), n as i16 + 1),
+            };
             let source = source_ids.get(key);
             ensure!(source.is_some(), "metric {}: unknown source {key:?}", m.key);
             sqlx::query("INSERT INTO metric_source (metric_id, source_id, priority) VALUES ($1, $2, $3)")
                 .bind(id)
                 .bind(source)
-                .bind(n as i16 + 1)
+                .bind(priority)
                 .execute(&mut *tx)
                 .await?;
         }
