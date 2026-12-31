@@ -9,9 +9,12 @@ use sandiego_core::{
 use sandiego_sources::{
     google_fit,
     homeassistant::{Client, HomeAssistantConnector},
-    mileage,
-    oura::{self, OuraApp, OuraConnector},
-    phone, prometheus, timeline,
+    labels, mileage,
+    oauth::{OAuthApp, Service},
+    oura::{self, OuraConnector},
+    phone, prometheus,
+    spotify::{self, SpotifyConnector},
+    timeline,
     weather::WeatherConnector,
 };
 use sqlx::PgPool;
@@ -81,6 +84,20 @@ enum ImportCommand {
         /// The vehicle's key in the config.
         #[arg(long)]
         vehicle: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Spotify's extended streaming history: the .zip as it arrives, or a folder of them.
+    Spotify {
+        path: PathBuf,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Groups for labels, as CSV with the columns label, group and weight. For kind `listen` these are genres.
+    Labels {
+        file: PathBuf,
+        #[arg(long)]
+        kind: String,
         #[arg(long)]
         apply: bool,
     },
@@ -168,6 +185,8 @@ async fn main() -> Result<()> {
                 ImportCommand::GoogleFit { folder, until, apply } => {
                     google_fit::import(&pool, &folder, tz, days::start_of(tz, until), apply).await?
                 }
+                ImportCommand::Spotify { path, apply } => spotify::import(&pool, &path, tz, apply).await?,
+                ImportCommand::Labels { file, kind, apply } => labels::import(&pool, &file, &kind, apply).await?,
                 ImportCommand::Odometer { file, vehicle, apply } => {
                     mileage::import(&pool, &file, &vehicle, &config.vehicles, tz, apply).await?
                 }
@@ -199,6 +218,18 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The application registered with a service, if its ID and secret are in the environment.
+fn sign_in(config: &Config, service: &'static Service) -> Result<Option<OAuthApp>> {
+    let name = service.name.to_uppercase();
+    match (env(&format!("{name}_CLIENT_ID")), env(&format!("{name}_CLIENT_SECRET")), &config.public_url) {
+        (Ok(id), Ok(secret), Some(url)) => Ok(Some(OAuthApp::new(service, id, secret, url)?)),
+        _ => {
+            tracing::warn!("{} is off: it needs {name}_CLIENT_ID, {name}_CLIENT_SECRET and public_url", service.title);
+            Ok(None)
+        }
+    }
+}
+
 async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std::net::SocketAddr) -> Result<()> {
     let (stop, stopped) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -218,18 +249,22 @@ async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std
             Err(e) => tracing::warn!("Home Assistant connector is off: {e:#}"),
         }
     }
-    let mut ring = None;
-    if let (Some(settings), Some(url)) = (config.oura.clone(), &config.public_url) {
-        match (env("OURA_CLIENT_ID"), env("OURA_CLIENT_SECRET")) {
-            (Ok(id), Ok(secret)) => {
-                let app = OuraApp::new(id, secret, url)?;
-                let kick = Arc::new(Notify::new());
-                let connector = OuraConnector::new(settings, app.clone(), tz, pool.clone());
-                tasks.spawn(sandiego_sources::run(connector, pool.clone(), kick.clone(), stopped.clone()));
-                ring = Some(web::Ring { app, kick });
-            }
-            _ => tracing::warn!("{} connector is off: OURA_CLIENT_ID and OURA_CLIENT_SECRET are not set", oura::NAME),
-        }
+    let mut services = web::Services::new();
+    if let Some(settings) = config.oura.clone()
+        && let Some(app) = sign_in(&config, &oura::SERVICE)?
+    {
+        let kick = Arc::new(Notify::new());
+        let connector = OuraConnector::new(settings, app.clone(), tz, pool.clone());
+        tasks.spawn(sandiego_sources::run(connector, pool.clone(), kick.clone(), stopped.clone()));
+        services.insert(app.service.name, web::SignIn { app, kick });
+    }
+    if let Some(settings) = config.spotify.clone()
+        && let Some(app) = sign_in(&config, &spotify::SERVICE)?
+    {
+        let kick = Arc::new(Notify::new());
+        let connector = SpotifyConnector::new(settings, app.clone(), tz, pool.clone());
+        tasks.spawn(sandiego_sources::run(connector, pool.clone(), kick.clone(), stopped.clone()));
+        services.insert(app.service.name, web::SignIn { app, kick });
     }
     if let Some(settings) = config.weather.clone() {
         let connector = WeatherConnector::new(settings, tz, pool.clone())?;
@@ -240,7 +275,7 @@ async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std
     }
     tasks.spawn(rebuild_loop(config.clone(), pool.clone(), stopped.clone()));
 
-    let app = web::router(config, pool, reader, ring).await?;
+    let app = web::router(config, pool, reader, services).await?;
     let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("listening on {listen}"))?;
     tracing::info!(%listen, version = env!("CARGO_PKG_VERSION"), "ready");
     axum::serve(listener, app).with_graceful_shutdown(shutdown()).await?;

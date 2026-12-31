@@ -8,6 +8,10 @@
 <h2>Logged</h2>
 <table class="times"><tbody>{% for n in notes %}<tr><td>{{ n.0 }}</td><td>{{ n.1 }}</td></tr>{% endfor %}</tbody></table>
 {% endif %}
+{% if !artists.is_empty() %}
+<h2>Music</h2>
+<table class="times"><tbody>{% for a in artists %}<tr><td>{{ a.0 }}</td><td>{{ a.1 }}</td></tr>{% endfor %}</tbody></table>
+{% endif %}
 {% if !places.is_empty() %}
 <h2>Places</h2>
 <table class="times"><thead><tr><th>Place</th><th>From</th><th>To</th></tr></thead><tbody>

@@ -88,6 +88,27 @@ pub async fn refresh_views(pool: &PgPool, tz: chrono_tz::Tz) -> Result<()> {
         ),
         ("intraday_5m", format!("SELECT ts AS time{five}\nFROM intraday_5m GROUP BY ts")),
         ("intraday_1m", format!("SELECT ts AS time{one}\nFROM sample WHERE width_s = 60 GROUP BY ts")),
+        // Only plays from the source that counts for the day, so an export and recent plays are never both included.
+        // span.attrs is otherwise private (it holds coordinates for places), so harmless fields are picked by name.
+        (
+            "listens",
+            format!(
+                "SELECT x.start_ts, x.end_ts, d.day, x.label AS artist, x.attrs->>'track' AS track, x.attrs->>'album' AS album,
+ (extract(epoch FROM x.end_ts - x.start_ts) / 3600.0)::float8 AS hours, s.key AS source
+FROM span x JOIN source s ON s.id = x.source_id
+JOIN daily d ON d.metric_id = (SELECT id FROM metric WHERE key = 'listening_time') AND d.stat = 'hours'
+ AND d.day = (x.start_ts AT TIME ZONE '{}')::date AND d.source_id = x.source_id
+WHERE x.kind = 'listen'",
+                tz.name()
+            ),
+        ),
+        // Each play's time is shared among its artist's genres.
+        (
+            "listening_by_genre",
+            "SELECT l.day, g.group_name AS genre, sum(l.hours * g.weight) AS hours
+FROM api.listens l JOIN label_group g ON g.kind = 'listen' AND g.label = l.artist GROUP BY 1, 2"
+                .into(),
+        ),
     ];
     let mut tx = pool.begin().await?;
     for (name, body) in views {
@@ -100,7 +121,7 @@ pub async fn refresh_views(pool: &PgPool, tz: chrono_tz::Tz) -> Result<()> {
             continue;
         }
         for sql in [
-            format!("DROP VIEW IF EXISTS api.{name}"),
+            format!("DROP VIEW IF EXISTS api.{name} CASCADE"),
             format!("CREATE VIEW api.{name} AS {body}"),
             format!("COMMENT ON VIEW api.{name} IS '{hash}'"),
         ] {

@@ -18,6 +18,9 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("google_takeout", "Google Fit, from Takeout"),
     ("google_timeline", "Google Timeline"),
     ("openmeteo", "Open-Meteo"),
+    ("spotify", "Spotify"),
+    ("spotify_account", "Spotify, account data"),
+    ("spotify_recent", "Spotify, recently played"),
     ("odometer", "Between odometer readings"),
     ("estimated", "Estimated since the last odometer reading"),
 ];
@@ -150,6 +153,14 @@ pub fn builtin() -> Vec<MetricDef> {
         };
         all.push(spans(metric(key, name, "h", "activity", &["hours"], sources), "activity", label));
     }
+    all.push(fast(about(
+        spans(
+            metric("listening_time", "Music", "h", "music", &["hours", "count"], &["manual", "spotify", "spotify_account", "spotify_recent"]),
+            "listen",
+            "",
+        ),
+        "Real play time from Spotify exports. The latest weeks are worked out from song lengths until an export covers them.",
+    )));
     all.push(metric("weight", "Weight", "lb", "body", &["mean"], body));
     all.push(metric("drive_distance", "Driving distance", "mi", "travel", &["sum"], &["google_timeline"]));
     all.push(metric("walk_distance", "Walking distance", "mi", "travel", &["sum"], &["google_timeline"]));

@@ -1,10 +1,13 @@
 //! Connectors: each one polls its source on its own schedule and cannot stop the others.
 pub mod google_fit;
 pub mod homeassistant;
+pub mod labels;
 pub mod mileage;
+pub mod oauth;
 pub mod oura;
 pub mod phone;
 pub mod prometheus;
+pub mod spotify;
 pub mod timeline;
 pub mod weather;
 

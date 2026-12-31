@@ -101,3 +101,7 @@ radius_m = 100
 key = "car"
 name = "Car"
 current = true
+
+# Recently played songs. Needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in .env.
+[spotify]
+poll_seconds = 900

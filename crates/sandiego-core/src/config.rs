@@ -15,6 +15,7 @@ pub struct Config {
     pub phone: Option<Phone>,
     pub prometheus: Option<Prometheus>,
     pub weather: Option<Weather>,
+    pub spotify: Option<Spotify>,
     /// Names for places in Google Timeline, which knows them only by an id.
     #[serde(default, rename = "place")]
     pub places: Vec<Place>,
@@ -45,6 +46,15 @@ pub struct Oura {
     pub poll_seconds: u64,
     #[serde(default = "day_and_a_half")]
     pub quiet_hours: f32,
+}
+
+/// Recently played songs, read from Spotify itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spotify {
+    /// Spotify only remembers the last 50 plays, so this must stay well under the time 50 songs take.
+    #[serde(default = "quarter_hour")]
+    pub poll_seconds: u64,
 }
 
 /// Open-Meteo. Coordinates are rounded to 0.1 degrees (about 7 miles) before they are sent.
@@ -190,6 +200,9 @@ fn home_zone() -> Tz {
 }
 fn five_minutes() -> u64 {
     300
+}
+fn quarter_hour() -> u64 {
+    900
 }
 fn half_hour() -> u64 {
     1800

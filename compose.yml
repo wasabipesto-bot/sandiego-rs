@@ -16,6 +16,8 @@ services:
       HOME_ASSISTANT_API_KEY: ${HOME_ASSISTANT_API_KEY:-}
       OURA_CLIENT_ID: ${OURA_CLIENT_ID:-}
       OURA_CLIENT_SECRET: ${OURA_CLIENT_SECRET:-}
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:-}
+      SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:-}
     volumes:
       - ./config.toml:/etc/sandiego/config.toml:ro
       - ./imports:/imports:ro # files for `sandiego import`

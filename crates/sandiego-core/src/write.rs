@@ -184,3 +184,38 @@ pub async fn replace_spans_between(
     mark_dirty(tx, &days).await?;
     Ok(gone.len() + upsert_spans(tx, tz, source, rows).await?)
 }
+
+/// Insert or update many spans of one kind at once, with extra fields. For sources with far too many to go one by one.
+pub async fn upsert_spans_with(
+    tx: &mut PgConnection,
+    tz: Tz,
+    source: i16,
+    kind: &str,
+    rows: &[(NewSpan, serde_json::Value)],
+) -> Result<usize> {
+    let mut changed = 0;
+    for part in rows.chunks(5_000) {
+        let touched_spans: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "INSERT INTO span (source_id, kind, label, start_ts, end_ts, external_id, attrs)
+             SELECT DISTINCT ON (id) $1, $2, label, a, b, id, attrs
+             FROM unnest($3::text[], $4::timestamptz[], $5::timestamptz[], $6::text[], $7::jsonb[]) AS x(label, a, b, id, attrs)
+             ON CONFLICT (source_id, kind, external_id)
+             DO UPDATE SET label = excluded.label, start_ts = excluded.start_ts, end_ts = excluded.end_ts, attrs = excluded.attrs
+             WHERE (span.label, span.start_ts, span.end_ts, span.attrs)
+                 IS DISTINCT FROM (excluded.label, excluded.start_ts, excluded.end_ts, excluded.attrs)
+             RETURNING start_ts, end_ts",
+        )
+        .bind(source)
+        .bind(kind)
+        .bind(part.iter().map(|r| r.0.label.clone()).collect::<Vec<_>>())
+        .bind(part.iter().map(|r| r.0.start).collect::<Vec<_>>())
+        .bind(part.iter().map(|r| r.0.end).collect::<Vec<_>>())
+        .bind(part.iter().map(|r| r.0.external_id.clone()).collect::<Vec<_>>())
+        .bind(part.iter().map(|r| r.1.clone()).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await?;
+        changed += touched_spans.len();
+        mark_dirty(tx, &touched_spans.iter().flat_map(|(a, b)| touched(tz, *a, *b)).collect()).await?;
+    }
+    Ok(changed)
+}
