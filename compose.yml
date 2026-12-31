@@ -14,6 +14,8 @@ services:
       DATABASE_URL: postgres://sandiego:${POSTGRES_PASSWORD:?set in .env}@db:5432/sandiego
       SANDIEGO_READER_PASSWORD: ${SANDIEGO_READER_PASSWORD:?set in .env}
       HOME_ASSISTANT_API_KEY: ${HOME_ASSISTANT_API_KEY:-}
+      OURA_CLIENT_ID: ${OURA_CLIENT_ID:-}
+      OURA_CLIENT_SECRET: ${OURA_CLIENT_SECRET:-}
     volumes:
       - ./config.toml:/etc/sandiego/config.toml:ro
     mem_limit: 512m

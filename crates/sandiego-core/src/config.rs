@@ -11,6 +11,13 @@ pub struct Config {
     pub timezone: Tz,
     pub access: Option<Access>,
     pub homeassistant: Option<HomeAssistant>,
+    pub oura: Option<Oura>,
+    pub phone: Option<Phone>,
+    pub prometheus: Option<Prometheus>,
+    /// Where the web pages live, such as `https://sandiego.example.com`. Needed for signing in to Oura and for entry.
+    pub public_url: Option<String>,
+    #[serde(default = "glass")]
+    pub water_glass_oz: f64,
     /// Metrics added to (or changed from) the built-in catalog.
     #[serde(default, rename = "metric")]
     pub metrics: Vec<MetricDef>,
@@ -27,6 +34,55 @@ pub struct Access {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Oura {
+    #[serde(default = "half_hour")]
+    pub poll_seconds: u64,
+    #[serde(default = "day_and_a_half")]
+    pub quiet_hours: f32,
+}
+
+/// Notifications through Home Assistant's phone app.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Phone {
+    /// The notify service, such as `mobile_app_pixel`.
+    pub service: String,
+    /// Local times to ask for a mood.
+    #[serde(default)]
+    pub mood_times: Vec<chrono::NaiveTime>,
+}
+
+/// Where `sandiego import prometheus` reads old Home Assistant values.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prometheus {
+    pub url: String,
+    #[serde(default)]
+    pub series: Vec<Series>,
+    /// Nights inferred from phone charging.
+    pub charging: Option<Charging>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Series {
+    pub query: String,
+    /// Unit of the exported value when it differs from the metric's.
+    pub unit: Option<String>,
+    #[serde(flatten)]
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Charging {
+    /// Battery level in percent.
+    pub level: String,
+    /// When the battery state last changed, as a Unix time.
+    pub changed: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HomeAssistant {
     pub url: String,
     #[serde(default = "five_minutes")]
@@ -39,6 +95,8 @@ pub struct HomeAssistant {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Entity {
     pub id: String,
+    /// Alert when nothing new has arrived for this long.
+    pub quiet_hours: Option<f32>,
     #[serde(flatten)]
     pub mode: Mode,
 }
@@ -61,6 +119,8 @@ pub enum Mode {
     },
     /// The Companion App's sleep segment sensor.
     SleepSegment,
+    /// A text helper holding `<value> <time>`, written by an automation when a notification button is tapped.
+    Tap { metric: String },
     /// Each stretch in one state is a span. With `labels`, states not listed are ignored.
     State {
         kind: String,
@@ -94,6 +154,15 @@ fn home_zone() -> Tz {
 }
 fn five_minutes() -> u64 {
     300
+}
+fn half_hour() -> u64 {
+    1800
+}
+fn day_and_a_half() -> f32 {
+    36.0
+}
+fn glass() -> f64 {
+    12.0
 }
 fn one_day() -> f64 {
     24.0

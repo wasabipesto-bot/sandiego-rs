@@ -27,7 +27,7 @@ pub async fn migrate(pool: &PgPool, config: &Config, reader_password: Option<&st
     MIGRATOR.run(pool).await.context("applying migrations")?;
     crate::catalog::sync(pool, &config.metrics).await?;
     ensure_reader(pool, reader_password).await?;
-    refresh_views(pool).await
+    refresh_views(pool, config.timezone).await
 }
 
 /// The account Grafana and the query endpoint use. The database, not the app, enforces what it can do.
@@ -58,7 +58,7 @@ fn ident(name: &str) -> String {
 }
 
 /// Rebuild the wide views when the catalog has changed: one column per metric (and extra statistic).
-pub async fn refresh_views(pool: &PgPool) -> Result<()> {
+pub async fn refresh_views(pool: &PgPool, tz: chrono_tz::Tz) -> Result<()> {
     let metrics: Vec<(i32, String, Vec<String>, bool)> =
         sqlx::query_as("SELECT id, key, daily_stats, intraday FROM metric ORDER BY category, key")
             .fetch_all(pool)
@@ -82,7 +82,10 @@ pub async fn refresh_views(pool: &PgPool) -> Result<()> {
         }
     }
     let views = [
-        ("daily_wide", format!("SELECT day, day::timestamp AS time{daily}\nFROM daily GROUP BY day")),
+        (
+            "daily_wide", // Local midnight as a real point in time; a bare timestamp would be drawn as the evening before.
+            format!("SELECT day, day::timestamp AT TIME ZONE '{}' AS time{daily}\nFROM daily GROUP BY day", tz.name()),
+        ),
         ("intraday_5m", format!("SELECT ts AS time{five}\nFROM intraday_5m GROUP BY ts")),
         ("intraday_1m", format!("SELECT ts AS time{one}\nFROM sample WHERE width_s = 60 GROUP BY ts")),
     ];

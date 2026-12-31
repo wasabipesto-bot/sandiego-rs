@@ -6,6 +6,10 @@ REPO_DIR := env("SANDIEGO_REPO_DIR", "~/sandiego-rs")
 default:
     @just --list
 
+# Check the Oura parsing against Oura's sandbox (needs the network).
+oura-sandbox:
+    cargo test -p sandiego-sources sandbox -- --ignored --nocapture
+
 # Everything CI runs except the database test.
 check:
     cargo fmt --all --check

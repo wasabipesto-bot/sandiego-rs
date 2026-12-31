@@ -11,8 +11,10 @@ anyhow.workspace = true
 askama = "0.14"
 axum = "0.8"
 chrono.workspace = true
+chrono-tz.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 jsonwebtoken = "9"
+rand = "0.9"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

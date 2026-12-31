@@ -1,5 +1,7 @@
 # Copy to config.toml and adapt. Nothing in the real file belongs in the repository.
 timezone = "America/New_York"
+public_url = "https://sandiego.example.com"
+water_glass_oz = 12
 
 # The Cloudflare Access application in front of the web pages. Without this section the pages refuse everyone.
 [access]
@@ -28,6 +30,7 @@ id = "sensor.phone_daily_steps"
 mode = "daily_counter"
 metric = "steps"
 max_per_minute = 130
+quiet_hours = 36 # alert if the phone stops reporting
 
 # The Companion App's sleep segment sensor.
 [[homeassistant.entity]]
@@ -41,6 +44,12 @@ mode = "state"
 kind = "screen"
 labels = { on = "phone" }
 
+# Mood taps from the phone prompt; see "Mood prompts" in the README for the automation that fills this helper.
+[[homeassistant.entity]]
+id = "input_text.sandiego_mood"
+mode = "tap"
+metric = "mood"
+
 # Extra metrics, on top of the built-in catalog.
 [[metric]]
 key = "room_temperature_bedroom"
@@ -49,4 +58,29 @@ unit = "°F"
 category = "climate"
 stats = ["mean", "min", "max"]
 intraday = true
-sources = ["manual", "homeassistant"]
+sources = ["manual", "homeassistant", "prometheus"]
+
+# Oura. Put OURA_CLIENT_ID and OURA_CLIENT_SECRET in .env, register <public_url>/connect/oura/callback as the redirect
+# address of the Oura application, then press Connect on the status page.
+[oura]
+poll_seconds = 1800
+quiet_hours = 36
+
+# Notifications through the Home Assistant phone app: mood prompts, and one alert when a source goes quiet.
+[phone]
+service = "mobile_app_phone"
+mood_times = ["13:00:00", "20:30:00"]
+
+# Only for `sandiego import prometheus`, which fills old gaps from Home Assistant values kept in Prometheus.
+[prometheus]
+url = "http://prometheus.example:9090"
+
+[prometheus.charging]
+level = 'hassio_sensor_battery_percent{entity="sensor.phone_battery_level"}'
+changed = 'hassio_last_updated_time_seconds{entity="sensor.phone_battery_state"}'
+
+[[prometheus.series]]
+query = 'hassio_sensor_temperature_celsius{entity="sensor.bedroom_temperature"}'
+unit = "°C"
+mode = "reading"
+metric = "room_temperature_bedroom"

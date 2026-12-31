@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{% endblock %} · Sandiego</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+</head>
+<body>
+<nav><strong>Sandiego</strong> <a href="/">Today</a> <a href="/status">Status</a></nav>
+<main>
+{% block main %}{% endblock %}
+</main>
+</body>
+</html>

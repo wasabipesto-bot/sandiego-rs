@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block title %}Today{% endblock %}
+{% block main %}
+<h1>How are you feeling?</h1>
+<form method="post" action="/log" class="entry">
+<div class="moods">
+{% for m in moods %}<button name="mood" value="{{ m.0 }}">{{ m.1 }}</button>{% endfor %}
+</div>
+<button name="water" value="1" class="quiet">Water, {{ glass }} oz</button>
+<details><summary>Add a note or another time</summary>
+<label>Note <input name="note" maxlength="500" autocomplete="off"></label>
+<label>Time <input name="at" type="datetime-local"></label>
+<p class="soft">Fill these in, then press a button above.</p>
+</details>
+</form>
+{% if !entries.is_empty() %}
+<h2>Recent entries</h2>
+<ul class="entries">
+{% for e in entries %}
+<li><span>{{ e.text }}{% if !e.note.is_empty() %} <span class="soft">{{ e.note }}</span>{% endif %}</span> <span class="soft">{{ e.when }}</span>
+<form method="post" action="/log/undo"><input type="hidden" name="metric" value="{{ e.metric }}"><input type="hidden" name="ts" value="{{ e.ts }}"><button class="link" aria-label="Undo {{ e.text }}, {{ e.when }}">Undo</button></form></li>
+{% endfor %}
+</ul>
+{% endif %}
+<h2>Your days</h2>
+<div class="scroll"><table>
+<thead><tr><th></th><th class="n">Today so far</th><th class="n">Yesterday</th></tr></thead>
+<tbody>{% for n in numbers %}<tr><td>{{ n.name }}</td><td class="n">{{ n.today }}</td><td class="n">{{ n.yesterday }}</td></tr>{% endfor %}</tbody>
+</table></div>
+{% endblock %}

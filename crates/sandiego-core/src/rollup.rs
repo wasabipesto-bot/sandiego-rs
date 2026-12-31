@@ -66,8 +66,22 @@ pub fn sample_stat(stat: &str, samples: &[Sample], from: DateTime<Utc>, to: Date
         "last" => parts.iter().max_by_key(|p| p.start).map(|p| p.value),
         _ => {
             let pct: f64 = stat.strip_prefix('p')?.parse().ok()?;
-            let mut sorted: Vec<f64> = values().collect();
-            sorted.sort_by(f64::total_cmp);
+            let mut parts = parts;
+            parts.sort_by(|a, b| a.value.total_cmp(&b.value));
+            // Uneven widths (a dense workout, a sparse night) need weighing, or the dense part would dominate.
+            if parts.iter().any(|p| (p.weight - parts[0].weight).abs() > 1e-6) {
+                let goal = pct / 100.0 * parts.iter().map(|p| p.weight).sum::<f64>();
+                let mut seen = 0.0;
+                return parts
+                    .iter()
+                    .find(|p| {
+                        seen += p.weight;
+                        seen >= goal
+                    })
+                    .or(parts.last())
+                    .map(|p| p.value);
+            }
+            let sorted: Vec<f64> = parts.iter().map(|p| p.value).collect();
             let pos = pct / 100.0 * (sorted.len() - 1) as f64;
             let (lo, hi) = (pos.floor() as usize, pos.ceil() as usize);
             Some(sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo as f64))
@@ -169,6 +183,15 @@ mod tests {
         let v: Vec<Sample> = (0..5).map(|i| s(f64::from(i), None, f64::from(i) * 10.0)).collect();
         assert_eq!(stat("p50", &v), Some(20.0));
         assert_eq!(stat("p10", &v), Some(4.0));
+    }
+
+    #[test]
+    fn percentiles_weigh_uneven_readings() {
+        // Three hours at 60, one minute-by-minute burst at 150.
+        let mut v = vec![s(1.0, Some(3 * 3600), 60.0)];
+        v.extend((0..10).map(|i| s(5.0 + f64::from(i) / 60.0, Some(60), 150.0)));
+        assert_eq!(stat("p50", &v), Some(60.0));
+        assert_eq!(stat("p99", &v), Some(150.0));
     }
 
     #[test]
