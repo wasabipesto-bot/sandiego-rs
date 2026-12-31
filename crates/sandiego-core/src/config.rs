@@ -74,6 +74,8 @@ pub struct Place {
     pub latitude: f64,
     pub longitude: f64,
     pub radius_m: f64,
+    /// `Home` or `Work`: count all time here as that, even when Google did not see it that way.
+    pub counts_as: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

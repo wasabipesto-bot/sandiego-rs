@@ -6,12 +6,17 @@ use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
 use sandiego_core::{
     config::Place,
+    days::touched,
     rollup::Sample,
     write::{self, NewSpan},
 };
 use serde::Deserialize;
 use sqlx::PgPool;
-use std::{collections::HashMap, fmt::Write, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::Path,
+};
 
 const SOURCE: &str = "google_timeline";
 const METERS_PER_MILE: f64 = 1609.344;
@@ -83,9 +88,10 @@ fn meters(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * 6_371_000.0 * h.sqrt().asin()
 }
 
-/// Your own names win: the smallest place that contains the point, and the nearest of several equally small ones.
-/// So a building beats the campus around it, and a shop beats its neighbour. Then Google's guess at home and work.
-fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> String {
+/// The place's name, and what it counts as. Your own names win: the smallest place that contains the point, and the
+/// nearest of several equally small ones, so a building beats the campus around it and a shop beats its neighbour.
+/// A name does not hide that Google saw home or work there: moving house changes that over the years, a name does not.
+fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> (String, Option<String>) {
     let near = at.and_then(|at| {
         places
             .iter()
@@ -94,15 +100,15 @@ fn name(at: Option<(f64, f64)>, semantic: Option<&str>, places: &[Place]) -> Str
             .min_by(|(a, x), (b, y)| a.radius_m.total_cmp(&b.radius_m).then(x.total_cmp(y)))
             .map(|(p, _)| p)
     });
-    if let Some(p) = near {
-        return p.name.clone();
+    let guess = match semantic.unwrap_or_default().to_uppercase().as_str() {
+        "HOME" | "INFERRED_HOME" => Some("Home"),
+        "WORK" | "INFERRED_WORK" => Some("Work"),
+        _ => None,
+    };
+    match near {
+        Some(p) => (p.name.clone(), p.counts_as.clone().or(guess.map(String::from))),
+        None => (guess.unwrap_or(UNNAMED).into(), guess.map(String::from)),
     }
-    match semantic.unwrap_or_default().to_uppercase().as_str() {
-        "HOME" | "INFERRED_HOME" => "Home",
-        "WORK" | "INFERRED_WORK" => "Work",
-        _ => UNNAMED,
-    }
-    .into()
 }
 
 fn mode(kind: &str) -> &'static str {
@@ -119,9 +125,11 @@ fn mode(kind: &str) -> &'static str {
     }
 }
 
+/// What is known about a visit beyond its name.
 struct Located {
     external_id: String,
-    at: (f64, f64),
+    r#type: Option<String>,
+    at: Option<(f64, f64)>,
     place_id: Option<String>,
 }
 
@@ -152,13 +160,15 @@ fn parse(segments: &[Segment], places: &[Place]) -> Parsed {
                 continue;
             }
             let at = v.top_candidate.place_location.as_ref().and_then(coordinates);
-            out.places.push(span("place", &name(at, v.top_candidate.semantic_type.as_deref(), places)));
+            let (label, r#type) = name(at, v.top_candidate.semantic_type.as_deref(), places);
+            out.places.push(span("place", &label));
             out.journeys.push(span("activity", "still"));
-            out.located.extend(at.map(|at| Located {
+            out.located.push(Located {
                 external_id: id.clone(),
+                r#type,
                 at,
                 place_id: v.top_candidate.place_id.clone(),
-            }));
+            });
         } else if let Some(j) = &s.activity {
             let label = mode(j.top_candidate.as_ref().map_or("", |c| &c.r#type));
             out.journeys.push(span("activity", label));
@@ -222,18 +232,33 @@ pub async fn import(pool: &PgPool, file: &Path, places: &[Place], tz: Tz, apply:
         writeln!(report, "{key}: {:.0} miles", rows.iter().map(|r| r.value).sum::<f64>())?;
     }
     // Coordinates stay in the private part of the span; no view or API shows them.
-    sqlx::query(
-        "UPDATE span SET attrs = jsonb_strip_nulls(jsonb_build_object('lat', lat, 'lon', lon, 'place_id', place))
-         FROM unnest($2::text[], $3::float8[], $4::float8[], $5::text[]) AS x(id, lat, lon, place)
-         WHERE source_id = $1 AND kind = 'place' AND external_id = x.id",
+    let changed: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        "UPDATE span SET attrs = x.attrs FROM (
+             SELECT id, jsonb_strip_nulls(jsonb_build_object('lat', lat, 'lon', lon, 'place_id', place, 'type', type)) AS attrs
+             FROM unnest($2::text[], $3::float8[], $4::float8[], $5::text[], $6::text[]) AS u(id, lat, lon, place, type)) x
+         WHERE source_id = $1 AND kind = 'place' AND external_id = x.id AND span.attrs IS DISTINCT FROM x.attrs
+         RETURNING start_ts, end_ts",
     )
     .bind(source)
     .bind(parsed.located.iter().map(|l| l.external_id.clone()).collect::<Vec<_>>())
-    .bind(parsed.located.iter().map(|l| l.at.0).collect::<Vec<_>>())
-    .bind(parsed.located.iter().map(|l| l.at.1).collect::<Vec<_>>())
+    .bind(parsed.located.iter().map(|l| l.at.map(|a| a.0)).collect::<Vec<_>>())
+    .bind(parsed.located.iter().map(|l| l.at.map(|a| a.1)).collect::<Vec<_>>())
     .bind(parsed.located.iter().map(|l| l.place_id.clone()).collect::<Vec<_>>())
-    .execute(&mut *tx)
+    .bind(parsed.located.iter().map(|l| l.r#type.clone()).collect::<Vec<_>>())
+    .fetch_all(&mut *tx)
     .await?;
+    write::mark_dirty(&mut tx, &changed.iter().flat_map(|(a, b)| touched(tz, *a, *b)).collect()).await?;
+    let hours = |wanted: &str| -> f64 {
+        let ids: HashSet<&str> = parsed
+            .located
+            .iter()
+            .filter(|l| l.r#type.as_deref() == Some(wanted))
+            .map(|l| l.external_id.as_str())
+            .collect();
+        let visits = parsed.places.iter().filter(|s| ids.contains(s.external_id.as_str()));
+        visits.map(|s| (s.end - s.start).as_seconds_f64() / 3600.0).sum()
+    };
+    writeln!(report, "counted as home: {:.0} h, as work: {:.0} h", hours("Home"), hours("Work"))?;
     unnamed(&parsed, &mut report)?;
     finish(tx, "google-timeline", &sha256(&bytes), &mut report, apply).await?;
     Ok(report)
@@ -244,9 +269,9 @@ fn unnamed(parsed: &Parsed, report: &mut String) -> Result<()> {
     let at: HashMap<&str, &Located> = parsed.located.iter().map(|l| (l.external_id.as_str(), l)).collect();
     let mut totals: HashMap<String, (f64, usize, (f64, f64))> = HashMap::new();
     for s in parsed.places.iter().filter(|s| s.label == UNNAMED) {
-        if let Some(l) = at.get(s.external_id.as_str()) {
-            let key = l.place_id.clone().unwrap_or_else(|| format!("{:.3},{:.3}", l.at.0, l.at.1));
-            let t = totals.entry(key).or_insert((0.0, 0, l.at));
+        if let Some((l, at)) = at.get(s.external_id.as_str()).and_then(|l| Some((l, l.at?))) {
+            let key = l.place_id.clone().unwrap_or_else(|| format!("{:.3},{:.3}", at.0, at.1));
+            let t = totals.entry(key).or_insert((0.0, 0, at));
             t.0 += (s.end - s.start).as_seconds_f64() / 3600.0;
             t.1 += 1;
         }
@@ -286,7 +311,7 @@ mod tests {
     #[test]
     fn visits_and_journeys() {
         let export: Export = serde_json::from_str(EXPORT).unwrap();
-        let cafe = Place { name: "Café".into(), latitude: 40.1, longitude: -75.0, radius_m: 100.0 };
+        let cafe = Place { name: "Café".into(), latitude: 40.1, longitude: -75.0, radius_m: 100.0, counts_as: None };
         let out = parse(&export.semantic_segments, &[cafe]);
         assert_eq!(out.places.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["Home", "Café"]);
         assert_eq!(out.journeys.iter().map(|s| s.label.as_str()).collect::<Vec<_>>(), ["still", "vehicle", "still"]);
@@ -302,13 +327,22 @@ mod tests {
             latitude,
             longitude: -75.0,
             radius_m,
+            counts_as: None,
         };
         // The two shops are about 67 m apart, inside each other's circles.
-        let places = [place("Campus", 40.0, 1200.0), place("Pizza", 40.0, 100.0), place("Grocer", 40.0006, 100.0)];
-        assert_eq!(name(Some((40.0006, -75.0)), None, &places), "Grocer");
-        assert_eq!(name(Some((40.0001, -75.0)), None, &places), "Pizza");
-        assert_eq!(name(Some((40.005, -75.0)), Some("WORK"), &places), "Campus");
-        assert_eq!(name(Some((40.05, -75.0)), Some("WORK"), &places), "Work");
+        let mut places = [place("Campus", 40.0, 1200.0), place("Pizza", 40.0, 100.0), place("Grocer", 40.0006, 100.0)];
+        let find = |lat: f64, semantic: Option<&str>, places: &[Place]| {
+            let (name, counts) = name(Some((lat, -75.0)), semantic, places);
+            (name, counts.unwrap_or_default())
+        };
+        let is = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(find(40.0006, None, &places), is("Grocer", ""));
+        assert_eq!(find(40.0001, None, &places), is("Pizza", ""));
+        // Naming a place keeps what it was to you.
+        assert_eq!(find(40.005, Some("WORK"), &places), is("Campus", "Work"));
+        assert_eq!(find(40.05, Some("INFERRED_HOME"), &places), is("Home", "Home"));
+        places[1].counts_as = Some("Home".into());
+        assert_eq!(find(40.0, None, &places), is("Pizza", "Home"));
     }
 
     #[test]
