@@ -2,7 +2,10 @@ mod web;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use sandiego_core::{config::Config, db, legacy, rebuild, tokens};
+use sandiego_core::{
+    config::{Config, Mode},
+    db, legacy, rebuild, tokens,
+};
 use sandiego_sources::{
     homeassistant::{Client, HomeAssistantConnector},
     oura::{self, OuraApp, OuraConnector},
@@ -163,11 +166,12 @@ async fn serve(config: Config, pool: PgPool, reader: Option<String>, listen: std
         match env("HOME_ASSISTANT_API_KEY") {
             Ok(token) => {
                 let client = Client::new(&ha.url, token)?;
+                let helper = ha.entities.iter().find(|e| matches!(e.mode, Mode::Tap { .. })).map(|e| e.id.clone());
                 let connector = HomeAssistantConnector::new(ha, client.clone(), tz, pool.clone());
                 tasks.spawn(sandiego_sources::run(connector, pool.clone(), Arc::default(), stopped.clone()));
                 if let Some(settings) = config.phone.clone() {
                     let url = config.public_url.clone();
-                    tasks.spawn(phone::run(settings, url, client, tz, pool.clone(), stopped.clone()));
+                    tasks.spawn(phone::run(settings, helper, url, client, tz, pool.clone(), stopped.clone()));
                 }
             }
             Err(e) => tracing::warn!("Home Assistant connector is off: {e:#}"),

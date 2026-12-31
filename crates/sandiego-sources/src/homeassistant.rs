@@ -84,6 +84,11 @@ impl Client {
         Ok(lists.pop().unwrap_or_default())
     }
 
+    pub async fn exists(&self, entity: &str) -> Result<bool> {
+        let states: Vec<Current> = self.get("/api/states", &[]).await?;
+        Ok(states.iter().any(|s| s.entity_id == entity))
+    }
+
     /// Call a notify service, such as `mobile_app_pixel`.
     pub async fn notify(&self, service: &str, message: &serde_json::Value) -> Result<()> {
         let url = format!("{}/api/services/notify/{service}", self.url);

@@ -24,8 +24,11 @@ fn due(now: DateTime<Utc>, tz: Tz, times: &[NaiveTime]) -> Option<String> {
     })
 }
 
+/// `helper` is the entity that button taps end up in. Until it exists no prompt is sent, since its buttons would do
+/// nothing.
 pub async fn run(
     config: Phone,
+    helper: Option<String>,
     public_url: Option<String>,
     client: Client,
     tz: Tz,
@@ -33,7 +36,7 @@ pub async fn run(
     mut stop: watch::Receiver<bool>,
 ) {
     loop {
-        if let Err(e) = prompt(&config, public_url.as_deref(), &client, tz, &pool).await {
+        if let Err(e) = prompt(&config, public_url.as_deref(), helper.as_deref(), &client, tz, &pool).await {
             tracing::warn!("mood prompt: {e:#}");
         }
         if let Err(e) = alert(&config, &client, tz, &pool).await {
@@ -46,9 +49,20 @@ pub async fn run(
     }
 }
 
-async fn prompt(config: &Phone, public_url: Option<&str>, client: &Client, tz: Tz, pool: &PgPool) -> Result<()> {
+async fn prompt(
+    config: &Phone,
+    public_url: Option<&str>,
+    helper: Option<&str>,
+    client: &Client,
+    tz: Tz,
+    pool: &PgPool,
+) -> Result<()> {
     let now = Utc::now();
     let Some(key) = due(now, tz, &config.mood_times) else { return Ok(()) };
+    let Some(helper) = helper else { return Ok(()) };
+    if !client.exists(helper).await? {
+        return Ok(());
+    }
     let mut tx = pool.begin().await?;
     let first = sqlx::query("INSERT INTO prompt_sent (key) VALUES ($1) ON CONFLICT DO NOTHING")
         .bind(&key)

@@ -62,7 +62,7 @@ actions:
       value: "{{ trigger.event.data.action[-1] }} {{ trigger.event.time_fired.isoformat() }}"
 ```
 
-Sandiego reads the helper's history, so taps survive if it was down.
+Sandiego reads the helper's history, so taps survive if it was down. No prompt is sent until the helper exists.
 
 ## Filling old gaps
 
