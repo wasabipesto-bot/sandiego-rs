@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!config.example.toml
+!migrations
+!crates
+!ops/backup.sh
+!ops/backup-entrypoint.sh

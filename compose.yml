@@ -1,0 +1,62 @@
+# Images come from GHCR, built by CI on every push to main. Settings and secrets: .env (see .env.example).
+name: sandiego
+services:
+  app:
+    image: ghcr.io/wasabipesto-bot/sandiego-rs:${SANDIEGO_TAG:-main}
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:5922:5922"
+      - "${TAILNET_IP:?set in .env}:5922:5922"
+    environment:
+      DATABASE_URL: postgres://sandiego:${POSTGRES_PASSWORD:?set in .env}@db:5432/sandiego
+      SANDIEGO_READER_PASSWORD: ${SANDIEGO_READER_PASSWORD:?set in .env}
+      HOME_ASSISTANT_API_KEY: ${HOME_ASSISTANT_API_KEY:-}
+    volumes:
+      - ./config.toml:/etc/sandiego/config.toml:ro
+    mem_limit: 512m
+
+  db:
+    image: postgres:18.7
+    restart: unless-stopped
+    command: ["-c", "shared_buffers=256MB", "-c", "maintenance_work_mem=128MB", "-c", "random_page_cost=1.1"]
+    ports:
+      - "127.0.0.1:5443:5432"
+      - "${TAILNET_IP}:5443:5432" # Grafana, as sandiego_reader
+    environment:
+      POSTGRES_USER: sandiego
+      POSTGRES_DB: sandiego
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: during first-time setup the server answers only on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sandiego"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    shm_size: 256m
+    mem_limit: 1g
+
+  backup:
+    image: ghcr.io/wasabipesto-bot/sandiego-rs-backup:${SANDIEGO_TAG:-main}
+    build: { context: ., dockerfile: ops/backup.Dockerfile }
+    restart: unless-stopped
+    depends_on: [db]
+    environment:
+      PGHOST: db
+      PGUSER: sandiego
+      PGDATABASE: sandiego
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      BACKUP_REMOTE: ${BACKUP_REMOTE:-}
+      BACKUP_UTC_HOUR: ${BACKUP_UTC_HOUR:-4}
+      BACKUP_UTC_MINUTE: ${BACKUP_UTC_MINUTE:-40}
+    volumes:
+      - ./backups:/backups
+      - ./config.toml:/config/config.toml:ro
+      - ${BACKUP_SSH_DIR:-./ops/ssh}:/ssh:ro
+
+volumes:
+  pgdata:

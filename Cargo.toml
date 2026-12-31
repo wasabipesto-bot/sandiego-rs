@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/sandiego-core", "crates/sandiego-sources", "crates/sandiego"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+sandiego-core = { path = "crates/sandiego-core" }
+sandiego-sources = { path = "crates/sandiego-sources" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "postgres", "chrono", "json", "migrate", "macros"] }
+tokio = { version = "1", features = ["full"] }
+toml = "1"
+tracing = "0.1"
+
+[workspace.lints.clippy]
+# Database rows are read into tuples right where they are used.
+type_complexity = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"

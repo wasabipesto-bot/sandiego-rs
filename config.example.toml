@@ -1,0 +1,52 @@
+# Copy to config.toml and adapt. Nothing in the real file belongs in the repository.
+timezone = "America/New_York"
+
+# The Cloudflare Access application in front of the web pages. Without this section the pages refuse everyone.
+[access]
+team_domain = "example.cloudflareaccess.com"
+audience = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[homeassistant]
+url = "http://homeassistant.example:8123"
+poll_seconds = 300
+
+# A reading that holds until the next one.
+[[homeassistant.entity]]
+id = "sensor.thermostat_temperature"
+mode = "reading"
+metric = "indoor_temperature"
+
+[[homeassistant.entity]]
+id = "sensor.bedroom_temperature"
+mode = "reading"
+metric = "room_temperature_bedroom"
+max_hold_hours = 6
+
+# A counter that restarts at midnight.
+[[homeassistant.entity]]
+id = "sensor.phone_daily_steps"
+mode = "daily_counter"
+metric = "steps"
+max_per_minute = 130
+
+# The Companion App's sleep segment sensor.
+[[homeassistant.entity]]
+id = "sensor.phone_sleep_segment"
+mode = "sleep_segment"
+
+# Time spent in a state. Without `labels`, every state is kept under its own name.
+[[homeassistant.entity]]
+id = "binary_sensor.phone_interactive"
+mode = "state"
+kind = "screen"
+labels = { on = "phone" }
+
+# Extra metrics, on top of the built-in catalog.
+[[metric]]
+key = "room_temperature_bedroom"
+name = "Bedroom temperature"
+unit = "°F"
+category = "climate"
+stats = ["mean", "min", "max"]
+intraday = true
+sources = ["manual", "homeassistant"]
