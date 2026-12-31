@@ -1,0 +1,7 @@
+/target
+.env
+config.toml
+/data
+/backups
+/ops/ssh
+*.sql.gz
