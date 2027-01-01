@@ -75,7 +75,7 @@ just run import google-timeline /imports/Timeline.json            # shows what i
 just run import google-timeline /imports/Timeline.json --apply
 ```
 
-Repeat whenever you like: a newer export replaces the period it covers. Timeline does not name places, so the import lists the ones worth adding to `config.toml` as `[[place]]`; import again after adding some. A named place still counts as home or work for the years Google saw it that way; add `counts_as = "Home"`, with `from` and `until` dates if you moved, to decide that yourself. Coordinates are kept in the database but never shown by the API.
+Repeat whenever you like: a newer export replaces the period it covers. Timeline does not name places, so the import lists the ones worth adding to `config.toml` as `[[place]]`; import again after adding some. A named place still counts as home or work for the years Google saw it that way; add `counts_as = "Home"`, with `from` and `until` dates if you moved, to decide that yourself. A place with a radius of 500 m or more is an area, such as a campus: a stay there is split among the named buildings that Google's finer points fall in. Coordinates are kept in the database but never shown by the API.
 
 Each `[[vehicle]]` gets an odometer. `import odometer FILE.csv --vehicle KEY` reads a spreadsheet with a date and a reading per line, and the Miles page takes new ones. The miles between two readings are shared among the days in proportion to driving seen by Timeline or the phone, and always add up exactly to the odometer. Miles in a vehicle that was read daily are not counted towards the others.
 

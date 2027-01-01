@@ -20,6 +20,15 @@ use std::{
 
 const SOURCE: &str = "google_timeline";
 const METERS_PER_MILE: f64 = 1609.344;
+/// A named place at least this wide is an area, such as a campus. Google sometimes files a whole stay under one, and
+/// then the finer points it also kept say where in the area it was.
+const AREA_RADIUS: f64 = 500.0;
+/// Points within a building scatter this much, whatever its radius in the config.
+const SCATTER: f64 = 150.0;
+/// A phone that lies still records nothing, so silence between two sightings of one place means staying there.
+const LONGEST_SILENCE: Duration = Duration::hours(14);
+/// How long a single sighting speaks for the time around it when the next one is somewhere else.
+const SIGHTING: Duration = Duration::hours(2);
 /// The label of visits with no name yet.
 const UNNAMED: &str = "Elsewhere";
 
@@ -29,7 +38,7 @@ struct Export {
     semantic_segments: Vec<Segment>,
 }
 
-/// A visit, a journey, or raw points and memories, which are skipped.
+/// A visit, a journey, a list of points along the way, or a memory, which is skipped.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Segment {
@@ -37,6 +46,15 @@ struct Segment {
     end_time: DateTime<Utc>,
     visit: Option<Visit>,
     activity: Option<Journey>,
+    #[serde(default)]
+    timeline_path: Vec<PathPoint>,
+}
+
+#[derive(Deserialize)]
+struct PathPoint {
+    /// Coordinates, written as in `Point`.
+    point: String,
+    time: DateTime<Utc>,
 }
 
 #[derive(Deserialize)]
@@ -75,8 +93,8 @@ struct JourneyCandidate {
 }
 
 /// `50.0506312°, 14.3439906°`, or `geo:50.05,14.34` in some versions.
-fn coordinates(p: &Point) -> Option<(f64, f64)> {
-    let text = p.lat_lng.trim_start_matches("geo:").replace('°', "");
+fn coordinates(text: &str) -> Option<(f64, f64)> {
+    let text = text.trim_start_matches("geo:").replace('°', "");
     let (lat, lon) = text.split_once(',')?;
     Some((lat.trim().parse().ok()?, lon.trim().parse().ok()?))
 }
@@ -120,6 +138,85 @@ fn name(at: Option<(f64, f64)>, semantic: Option<&str>, day: NaiveDate, places: 
     }
 }
 
+/// The building, not area, that a point is in or next to.
+fn building(at: (f64, f64), places: &[Place]) -> Option<usize> {
+    let near = places.iter().enumerate().filter(|(_, p)| p.radius_m < AREA_RADIUS).map(|(i, p)| {
+        let distance = meters(at, (p.latitude, p.longitude));
+        (i, distance, distance <= p.radius_m.max(SCATTER))
+    });
+    near.filter(|n| n.2).min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
+}
+
+/// Somewhere the phone was for a while, or at one moment. `None` is in the area but in no named building.
+type Sighting = (DateTime<Utc>, DateTime<Utc>, Option<usize>);
+
+/// Cut a stay in an area into stretches at the buildings seen during it. Time nothing speaks for stays with the area.
+fn refine(from: DateTime<Utc>, to: DateTime<Utc>, seen: &[Sighting]) -> Vec<Sighting> {
+    let mut known: Vec<Sighting> = Vec::new();
+    for (i, (start, end, place)) in seen.iter().enumerate() {
+        let before = i.checked_sub(1).map(|j| seen[j]);
+        let after = seen.get(i + 1);
+        // Towards the same place, all the way; towards another, halfway but not far; towards the stay's ends, not far.
+        let reach = |gap: Duration, neighbour: Option<Option<usize>>| match neighbour {
+            Some(other) if other == *place && gap <= LONGEST_SILENCE => gap,
+            Some(_) => (gap / 2).min(SIGHTING),
+            None => gap.min(SIGHTING),
+        };
+        let back = reach(*start - before.map_or(from, |b| b.1), before.map(|b| b.2));
+        let ahead = reach(after.map_or(to, |a| a.0) - *end, after.map(|a| a.2));
+        known.push(((*start - back).max(from), (*end + ahead).min(to), *place));
+    }
+    let mut out: Vec<Sighting> = Vec::new();
+    let mut add = |a: DateTime<Utc>, b: DateTime<Utc>, place: Option<usize>| {
+        if b <= a {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if last.2 == place && last.1 == a => last.1 = b,
+            _ => out.push((a, b, place)),
+        }
+    };
+    let mut at = from;
+    for (a, b, place) in known {
+        add(at, a, None);
+        add(a.max(at), b, place);
+        at = at.max(b);
+    }
+    add(at, to, None);
+    out
+}
+
+/// What was seen during a stay: smaller visits Google nested in it, and points outside of those.
+fn sightings(
+    stay: &Segment,
+    nested: &[&Segment],
+    points: &[(DateTime<Utc>, (f64, f64))],
+    places: &[Place],
+) -> Vec<Sighting> {
+    let mut out: Vec<Sighting> = nested
+        .iter()
+        .filter(|n| n.start_time >= stay.start_time && n.end_time <= stay.end_time)
+        .filter_map(|n| {
+            let at = coordinates(&n.visit.as_ref()?.top_candidate.place_location.as_ref()?.lat_lng)?;
+            Some((n.start_time, n.end_time, building(at, places)))
+        })
+        .collect();
+    let visits = out.clone();
+    let first = points.partition_point(|p| p.0 < stay.start_time);
+    for (time, at) in points[first..].iter().take_while(|p| p.0 < stay.end_time) {
+        if !visits.iter().any(|v| v.0 <= *time && *time <= v.1) {
+            out.push((*time, *time, building(*at, places)));
+        }
+    }
+    out.sort_by_key(|s| (s.0, s.1));
+    // Nested visits can overlap each other slightly.
+    for i in 1..out.len() {
+        out[i].0 = out[i].0.max(out[i - 1].1);
+        out[i].1 = out[i].1.max(out[i].0);
+    }
+    out
+}
+
 fn mode(kind: &str) -> &'static str {
     match kind {
         "IN_PASSENGER_VEHICLE" | "IN_VEHICLE" | "IN_ROAD_VEHICLE" | "IN_TAXI" | "MOTORCYCLING" => "vehicle",
@@ -153,6 +250,11 @@ struct Parsed {
 
 fn parse(segments: &[Segment], places: &[Place], tz: Tz) -> Parsed {
     let mut out = Parsed::default();
+    let nested: Vec<&Segment> =
+        segments.iter().filter(|s| s.visit.as_ref().is_some_and(|v| v.hierarchy_level != 0)).collect();
+    let mut points: Vec<(DateTime<Utc>, (f64, f64))> =
+        segments.iter().flat_map(|s| &s.timeline_path).filter_map(|p| Some((p.time, coordinates(&p.point)?))).collect();
+    points.sort_by_key(|p| p.0);
     for s in segments.iter().filter(|s| s.end_time > s.start_time) {
         let id = s.start_time.timestamp_millis().to_string();
         let span = |kind: &str, label: &str| NewSpan {
@@ -168,16 +270,29 @@ fn parse(segments: &[Segment], places: &[Place], tz: Tz) -> Parsed {
             if v.hierarchy_level != 0 {
                 continue;
             }
-            let at = v.top_candidate.place_location.as_ref().and_then(coordinates);
-            let (label, r#type) = name(at, v.top_candidate.semantic_type.as_deref(), date_of(tz, s.start_time), places);
-            out.places.push(span("place", &label));
+            let at = v.top_candidate.place_location.as_ref().and_then(|p| coordinates(&p.lat_lng));
+            let semantic = v.top_candidate.semantic_type.as_deref();
             out.journeys.push(span("activity", "still"));
-            out.located.push(Located {
-                external_id: id.clone(),
-                r#type,
-                at,
-                place_id: v.top_candidate.place_id.clone(),
-            });
+            let (label, r#type) = name(at, semantic, date_of(tz, s.start_time), places);
+            let area = places.iter().any(|p| p.name == label && p.radius_m >= AREA_RADIUS);
+            let stretches = if area {
+                refine(s.start_time, s.end_time, &sightings(s, &nested, &points, places))
+            } else {
+                vec![(s.start_time, s.end_time, None)]
+            };
+            for (n, (start, end, place)) in stretches.into_iter().enumerate() {
+                let external_id = if n == 0 { id.clone() } else { format!("{id}/{n}") };
+                let (label, r#type, at) = match place.map(|i| &places[i]) {
+                    Some(p) => {
+                        let at = Some((p.latitude, p.longitude));
+                        let (label, counts) = name(at, None, date_of(tz, start), places);
+                        (label, counts, at)
+                    }
+                    None => (label.clone(), r#type.clone(), at),
+                };
+                out.places.push(NewSpan { kind: "place".into(), label, start, end, external_id: external_id.clone() });
+                out.located.push(Located { external_id, r#type, at, place_id: v.top_candidate.place_id.clone() });
+            }
         } else if let Some(j) = &s.activity {
             let label = mode(j.top_candidate.as_ref().map_or("", |c| &c.r#type));
             out.journeys.push(span("activity", label));
@@ -382,6 +497,24 @@ mod tests {
         assert_eq!(counts("2017-08-16", None), None);
         assert_eq!(counts("2018-08-16", Some("HOME")), None);
         assert_eq!(counts("2020-01-01", Some("WORK")).as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn a_stay_in_an_area_is_split_by_what_was_seen() {
+        let t = |h: i64| DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::hours(h);
+        let hours = |v: Vec<Sighting>| -> Vec<(i64, i64, Option<usize>)> {
+            v.into_iter().map(|s| ((s.0 - t(0)).num_hours(), (s.1 - t(0)).num_hours(), s.2)).collect()
+        };
+        // Seen in the dormitory in the evening and again in the morning: there all night.
+        let night = [(t(6), t(6), Some(0)), (t(15), t(15), Some(0))];
+        assert_eq!(hours(refine(t(0), t(24), &night)), [(0, 4, None), (4, 17, Some(0)), (17, 24, None)]);
+        // Then lunch elsewhere: the switch is halfway, and neither speaks for more than two hours.
+        let lunch = [(t(2), t(2), Some(0)), (t(4), t(5), Some(1)), (t(20), t(20), None)];
+        assert_eq!(hours(refine(t(0), t(24), &lunch)), [(0, 3, Some(0)), (3, 7, Some(1)), (7, 24, None)]);
+        // Too long a silence proves nothing.
+        let far = [(t(1), t(1), Some(0)), (t(23), t(23), Some(0))];
+        assert_eq!(hours(refine(t(0), t(24), &far)), [(0, 3, Some(0)), (3, 21, None), (21, 24, Some(0))]);
+        assert_eq!(hours(refine(t(0), t(24), &[])), [(0, 24, None)]);
     }
 
     #[test]
