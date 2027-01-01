@@ -7,7 +7,7 @@ use sandiego_core::{
     days, db, legacy, rebuild, tokens,
 };
 use sandiego_sources::{
-    google_fit,
+    asos, google_fit,
     homeassistant::{Client, HomeAssistantConnector},
     labels, mileage,
     oauth::{OAuthApp, Service},
@@ -84,6 +84,18 @@ enum ImportCommand {
         /// The vehicle's key in the config.
         #[arg(long)]
         vehicle: String,
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Outdoor temperature and humidity from an airport weather station's public archive, for days without any.
+    Station {
+        /// The station's code without the leading K, such as JFK.
+        #[arg(long)]
+        station: String,
+        #[arg(long)]
+        from: chrono::NaiveDate,
+        #[arg(long)]
+        to: chrono::NaiveDate,
         #[arg(long)]
         apply: bool,
     },
@@ -184,6 +196,9 @@ async fn main() -> Result<()> {
                 }
                 ImportCommand::GoogleFit { folder, until, apply } => {
                     google_fit::import(&pool, &folder, tz, days::start_of(tz, until), apply).await?
+                }
+                ImportCommand::Station { station, from, to, apply } => {
+                    asos::import(&pool, &station, tz, from, to, apply).await?
                 }
                 ImportCommand::Spotify { path, apply } => spotify::import(&pool, &path, tz, apply).await?,
                 ImportCommand::Labels { file, kind, apply } => labels::import(&pool, &file, &kind, apply).await?,

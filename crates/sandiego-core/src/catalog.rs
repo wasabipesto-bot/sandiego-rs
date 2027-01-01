@@ -18,6 +18,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("google_takeout", "Google Fit, from Takeout"),
     ("google_timeline", "Google Timeline"),
     ("openmeteo", "Open-Meteo"),
+    ("asos", "Weather station archive"),
     ("spotify", "Spotify"),
     ("spotify_account", "Spotify, account data"),
     ("spotify_recent", "Spotify, recently played"),
@@ -73,6 +74,7 @@ pub fn builtin() -> Vec<MetricDef> {
     let sky = &["openmeteo"];
     let ring = &["manual", "oura"];
     let hand = &["manual"];
+    let outdoors = &["manual", "homeassistant", "prometheus", "ha_history", "asos"];
     let mut all = vec![
         fast(about(
             metric("steps", "Steps", "steps", "body", &["sum"], body),
@@ -99,8 +101,8 @@ pub fn builtin() -> Vec<MetricDef> {
         metric("sleep", "Time asleep", "h", "sleep", &["hours"], body),
         fast(metric("indoor_temperature", "Indoor temperature", "°F", "climate", &["mean", "min", "max"], home)),
         fast(metric("indoor_humidity", "Indoor humidity", "%", "climate", &["mean", "min", "max"], home)),
-        fast(metric("outdoor_temperature", "Outdoor temperature", "°F", "climate", &["mean", "min", "max"], home)),
-        fast(metric("outdoor_humidity", "Outdoor humidity", "%", "climate", &["mean", "min", "max"], home)),
+        fast(metric("outdoor_temperature", "Outdoor temperature", "°F", "climate", &["mean", "min", "max"], outdoors)),
+        fast(metric("outdoor_humidity", "Outdoor humidity", "%", "climate", &["mean", "min", "max"], outdoors)),
         fast(spans(metric("phone_time", "Phone in use", "h", "devices", &["hours"], home), "screen", "phone")),
         fast(metric("desktop_time", "Desktop in use", "h", "devices", &["hours"], home)),
         fast(metric("tv_time", "TV on", "h", "devices", &["hours"], home)),

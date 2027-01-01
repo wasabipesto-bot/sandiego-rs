@@ -1,4 +1,5 @@
 //! Connectors: each one polls its source on its own schedule and cannot stop the others.
+pub mod asos;
 pub mod google_fit;
 pub mod homeassistant;
 pub mod labels;

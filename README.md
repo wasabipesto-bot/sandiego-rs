@@ -93,6 +93,8 @@ With a `[weather]` section, each day gets the weather and air quality of the are
 
 ## Filling old gaps
 
+`import station --station JFK --from 2020-01-01 --to 2024-12-31` fetches outdoor temperature and humidity from an airport weather station's [public archive](https://mesonet.agron.iastate.edu/request/download.phtml). It is used only for days nothing else covers.
+
 The `Takeout/Fit/All Data` folder of a Google Takeout holds steps, heart rate, weight and activity: `import google-fit FOLDER --until DATE`.
 
 If Prometheus scrapes Home Assistant, `sandiego import prometheus --from 2026-01-01 --to 2026-02-01` shows what it could fill in, and `--apply` keeps it. The `[prometheus]` section of the config says which series feed which metrics. Live Home Assistant data wins where both exist.
