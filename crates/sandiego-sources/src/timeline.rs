@@ -138,9 +138,12 @@ fn name(at: Option<(f64, f64)>, semantic: Option<&str>, day: NaiveDate, places: 
     }
 }
 
-/// The building, not area, that a point is in or next to.
-fn building(at: (f64, f64), places: &[Place]) -> Option<usize> {
-    let near = places.iter().enumerate().filter(|(_, p)| p.radius_m < AREA_RADIUS).map(|(i, p)| {
+/// The building within an area that a point is in or next to.
+fn building(at: (f64, f64), area: &Place, places: &[Place]) -> Option<usize> {
+    let inside = |p: &Place| {
+        p.radius_m < AREA_RADIUS && meters((area.latitude, area.longitude), (p.latitude, p.longitude)) <= area.radius_m
+    };
+    let near = places.iter().enumerate().filter(|(_, p)| inside(p)).map(|(i, p)| {
         let distance = meters(at, (p.latitude, p.longitude));
         (i, distance, distance <= p.radius_m.max(SCATTER))
     });
@@ -191,6 +194,7 @@ fn sightings(
     stay: &Segment,
     nested: &[&Segment],
     points: &[(DateTime<Utc>, (f64, f64))],
+    area: &Place,
     places: &[Place],
 ) -> Vec<Sighting> {
     let mut out: Vec<Sighting> = nested
@@ -198,14 +202,14 @@ fn sightings(
         .filter(|n| n.start_time >= stay.start_time && n.end_time <= stay.end_time)
         .filter_map(|n| {
             let at = coordinates(&n.visit.as_ref()?.top_candidate.place_location.as_ref()?.lat_lng)?;
-            Some((n.start_time, n.end_time, building(at, places)))
+            Some((n.start_time, n.end_time, building(at, area, places)))
         })
         .collect();
     let visits = out.clone();
     let first = points.partition_point(|p| p.0 < stay.start_time);
     for (time, at) in points[first..].iter().take_while(|p| p.0 < stay.end_time) {
         if !visits.iter().any(|v| v.0 <= *time && *time <= v.1) {
-            out.push((*time, *time, building(*at, places)));
+            out.push((*time, *time, building(*at, area, places)));
         }
     }
     out.sort_by_key(|s| (s.0, s.1));
@@ -274,9 +278,9 @@ fn parse(segments: &[Segment], places: &[Place], tz: Tz) -> Parsed {
             let semantic = v.top_candidate.semantic_type.as_deref();
             out.journeys.push(span("activity", "still"));
             let (label, r#type) = name(at, semantic, date_of(tz, s.start_time), places);
-            let area = places.iter().any(|p| p.name == label && p.radius_m >= AREA_RADIUS);
-            let stretches = if area {
-                refine(s.start_time, s.end_time, &sightings(s, &nested, &points, places))
+            let area = places.iter().find(|p| p.name == label && p.radius_m >= AREA_RADIUS);
+            let stretches = if let Some(area) = area {
+                refine(s.start_time, s.end_time, &sightings(s, &nested, &points, area, places))
             } else {
                 vec![(s.start_time, s.end_time, None)]
             };
@@ -497,6 +501,23 @@ mod tests {
         assert_eq!(counts("2017-08-16", None), None);
         assert_eq!(counts("2018-08-16", Some("HOME")), None);
         assert_eq!(counts("2020-01-01", Some("WORK")).as_deref(), Some("Work"));
+    }
+
+    #[test]
+    fn only_buildings_inside_the_area_count() {
+        let place = |latitude: f64, radius_m: f64| Place {
+            name: String::new(),
+            latitude,
+            longitude: -75.0,
+            radius_m,
+            counts_as: None,
+            from: None,
+            until: None,
+        };
+        let campus = place(40.0, 1000.0);
+        let places = [place(40.005, 100.0), place(40.5, 100.0)];
+        assert_eq!(building((40.0051, -75.0), &campus, &places), Some(0));
+        assert_eq!(building((40.5, -75.0), &campus, &places), None);
     }
 
     #[test]
