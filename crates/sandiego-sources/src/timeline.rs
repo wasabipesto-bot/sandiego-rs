@@ -127,9 +127,8 @@ fn name(at: Option<(f64, f64)>, semantic: Option<&str>, day: NaiveDate, places: 
         Some(p) => {
             let now = p.from.is_none_or(|d| day >= d) && p.until.is_none_or(|d| day < d);
             let counts = match &p.counts_as {
-                Some(c) if now => Some(c.clone()),
-                // Outside those days the place is not that; Google may still know it as something else.
-                Some(c) => guess.filter(|g| g != c).map(String::from),
+                // Once you say what a place is, Google has no say: it takes a parents' house for an office.
+                Some(c) => now.then(|| c.clone()),
                 None => guess.map(String::from),
             };
             (p.name.clone(), counts)
@@ -500,7 +499,7 @@ mod tests {
         assert_eq!(counts("2017-08-17", None).as_deref(), Some("Home"));
         assert_eq!(counts("2017-08-16", None), None);
         assert_eq!(counts("2018-08-16", Some("HOME")), None);
-        assert_eq!(counts("2020-01-01", Some("WORK")).as_deref(), Some("Work"));
+        assert_eq!(counts("2020-01-01", Some("WORK")), None);
     }
 
     #[test]

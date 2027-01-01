@@ -76,8 +76,8 @@ pub struct Place {
     pub radius_m: f64,
     /// `Home` or `Work`: count time here as that, whatever Google thought.
     pub counts_as: Option<String>,
-    /// The days it did, from the first up to but not including the last. Visits on other days do not count as it, even
-    /// when Google thinks so: a parents' house stops being home.
+    /// The days it did, from the first up to but not including the last. Visits on other days count as nothing,
+    /// whatever Google thinks: a parents' house stops being home.
     pub from: Option<chrono::NaiveDate>,
     pub until: Option<chrono::NaiveDate>,
 }
