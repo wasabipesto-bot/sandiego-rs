@@ -5,7 +5,7 @@ use crate::{
     homeassistant::{Row, readings},
 };
 use anyhow::{Context, Result, ensure};
-use chrono::{DateTime, Datelike, Days, Duration, NaiveDate, NaiveDateTime, Utc};
+use chrono::{Datelike, Days, Duration, NaiveDate, NaiveDateTime, Utc};
 use chrono_tz::Tz;
 use sandiego_core::{days::start_of, write};
 use sqlx::PgPool;
@@ -107,6 +107,7 @@ pub async fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::DateTime;
 
     #[test]
     fn reads_the_archive_format() {
